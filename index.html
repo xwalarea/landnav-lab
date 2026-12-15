@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>LANDNAV LAB - Tactical Map & Romer Scale Workstation</title>
+    <link rel="manifest" href="/manifest.json" />
+    <meta name="theme-color" content="#0f172a" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="LANDNAV LAB" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" href="/assets/aistudio/landnav.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <meta name="description" content="LANDNAV LAB: Laboratorium navigasi darat dan aplikasi GIS taktis untuk membuka GeoPDF, GeoTIFF, KML, KMZ dengan penggaris digital, protraktor sudut peta, simulasi roamer scale militer, dan pembacaan koordinat UTM serta geografis." />
+    <meta property="og:title" content="LANDNAV LAB - Tactical Map & Romer Scale Workstation" />
+    <meta property="og:description" content="LANDNAV LAB: Laboratorium navigasi darat dan aplikasi GIS taktis untuk membuka GeoPDF, GeoTIFF, KML, KMZ dengan penggaris digital, protraktor sudut peta, simulasi roamer scale militer, dan pembacaan koordinat UTM serta geografis." />
+    <meta property="og:image" content="/assets/aistudio/landnav.png" />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  </head>
+  <body class="bg-slate-950 text-slate-100 antialiased overflow-hidden select-none font-sans">
+    <div id="root">
+      <div id="initial-splash-screen" class="fixed inset-0 z-50 flex flex-col items-center justify-center bg-slate-950 p-4">
+        <div class="w-24 h-24 sm:w-28 sm:h-28 p-3 sm:p-3.5 rounded-2xl bg-white shadow-xl flex items-center justify-center border border-slate-200/40">
+          <img
+            src="/landnav.png"
+            alt="LANDNAV LAB"
+            class="w-full h-full object-contain"
+          />
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

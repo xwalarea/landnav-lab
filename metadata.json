@@ -1,0 +1,6 @@
+{
+  "name": "GeoTactical Map & Romer Scale Workstation",
+  "description": "Aplikasi desktop dan web GIS taktis untuk membuka GeoPDF, GeoTIFF, KML, KMZ dengan penggaris digital, protraktor sudut peta, simulasi roamer scale militer, dan pembacaan koordinat UTM serta geografis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

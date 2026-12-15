@@ -1,0 +1,187 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: #f8fafc;
+    color: #0f172a;
+    overscroll-behavior: none;
+    -webkit-text-size-adjust: 100%;
+  }
+  
+  .font-mono {
+    font-family: 'JetBrains Mono', monospace;
+  }
+}
+
+/* Main Leaflet & Tactical Map Wrapper / Container Touch-Action Lock & Base Z-Index Isolation */
+.leaflet-container,
+.leaflet-map-wrapper,
+.tactical-map-container {
+  position: relative;
+  z-index: 0;
+  isolation: isolate;
+  touch-action: none !important;
+  -ms-touch-action: none !important;
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Outer Rotatable Wrapper (outside .leaflet-map-pane): centered via transform-origin: center center
+   (150vmax diagonal coverage) so rotating in "Heading Up" mode never shifts marker coordinates. */
+.heading-up-outer-wrapper,
+.leaflet-rotate-pane {
+  position: absolute;
+  transform-origin: center center !important;
+  z-index: 10 !important;
+}
+
+/* .leaflet-map-pane must NEVER receive direct CSS transform: rotate(), which conflicts with
+   Leaflet's internal translate3d positioning and shifts the GPS marker off its true coordinates. */
+.leaflet-map-pane {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform: none !important;
+  transition: none !important;
+  z-index: 10 !important;
+}
+
+/* Strip all CSS transitions from map overlays, SVG vector paths, and marker wrappers during pan/drag
+   so Waypoints, Tracks/Routes, and Areas stay rigidly locked 1:1 to the underlying map tiles. */
+.leaflet-pane,
+.leaflet-overlay-pane,
+.leaflet-marker-pane,
+.leaflet-marker-icon,
+.leaflet-image-layer,
+.leaflet-zoom-animated,
+.leaflet-interactive,
+[data-testid="spatial-features-context-hit-layer"],
+[data-testid="spatial-features-context-hit-layer"] *,
+[data-testid="tactical-map-overlay-canvas"],
+[data-testid="online-basemap-layer"],
+[data-testid="raster-overlay-layer"],
+[data-testid="gps-user-location-overlay"],
+[data-testid="gps-user-location-marker"],
+[data-testid="gps-accuracy-circle"],
+[data-testid="navigate-to-target-marker"],
+[data-testid="long-press-temp-pin"],
+[data-testid="tracklog-quick-waypoint-marker"] {
+  transition: none !important;
+  transition-property: none !important;
+  transition-duration: 0s !important;
+}
+
+/* Leaflet Control Container explicitly maintains a higher z-index as a separate sibling layer above the rotated wrapper */
+.leaflet-control-container {
+  position: absolute;
+  z-index: 1000 !important;
+  transform: none !important;
+}
+
+/* Clean Minimalist Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(241, 245, 249, 0.8);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.7);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.9);
+}
+
+/* Hide scrollbar for horizontal mobile toolbars while preserving touch swipe scrolling */
+.hide-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.hide-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Map canvas cursors */
+.cursor-crosshair-tactical {
+  cursor: crosshair;
+}
+
+.cursor-grab-map {
+  cursor: grab;
+}
+
+.cursor-grab-map:active {
+  cursor: grabbing;
+}
+
+/* ========================================================================== */
+/* WYSIWYG PRINT MEDIA STYLES                                                 */
+/* Hide chrome, buttons, sidebars & dimmed backdrop during window.print()     */
+/* ========================================================================== */
+@media print {
+  @page {
+    margin: 0mm;
+    size: auto;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100% !important;
+    height: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    overflow: hidden !important;
+  }
+
+  /* Hide all UI navigation, floating buttons, HUDs, dialogs & dimmed overlay */
+  header,
+  footer,
+  nav,
+  aside,
+  button,
+  input,
+  select,
+  [data-testid="header-container"],
+  [data-testid="bottom-telemetry-bar"],
+  [data-testid="tactical-hud"],
+  [data-testid="print-controls-bar"],
+  [data-testid="dimmed-backdrop-mask"],
+  [data-testid="floating-zoom-in-btn"],
+  [data-testid="floating-zoom-out-btn"],
+  [data-testid="floating-reset-view-btn"],
+  [data-testid="floating-zoom-level-btn"],
+  [data-testid="right-click-context-menu"],
+  [role="dialog"],
+  .no-print {
+    display: none !important;
+  }
+
+  /* Make sure Print Bounding Box and Corner Coordinates print with 100% clarity */
+  .print-bounding-box {
+    border: 2px solid #000000 !important;
+    box-shadow: none !important;
+  }
+
+  .print-corner-badge {
+    display: block !important;
+    background: rgba(255, 255, 255, 0.95) !important;
+    color: #000000 !important;
+    border-color: #000000 !important;
+    box-shadow: none !important;
+  }
+}
+

@@ -1,0 +1,6 @@
+{
+  "summary": "Implementation plan to remove the Hapus (eraser) button from the right-side floating drawing toolbar across PWA and APK while preserving all Bottom Sheet and Data Manager delete controls and existing map tools.",
+  "updatedAt": "2026-12-07T15:11:55.634575843Z",
+  "requestFeedback": true,
+  "userFacing": true
+}

@@ -1,0 +1,45 @@
+{
+  "id": "/",
+  "name": "LANDNAV LAB - Tactical Map & Romer Scale Workstation",
+  "short_name": "LANDNAV LAB",
+  "description": "LANDNAV LAB: Laboratorium navigasi darat dan aplikasi GIS taktis offline-first untuk membuka GeoPDF, GeoTIFF, KML, KMZ dengan penggaris digital, protraktor sudut peta, simulasi romer scale militer, dan pembacaan koordinat UTM serta geografis.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "theme_color": "#0f172a",
+  "background_color": "#020617",
+  "categories": ["navigation", "utilities", "education"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/landnav.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
