@@ -514,6 +514,16 @@ export function undoRouteBuilderLastSegment(
   };
 }
 
+/**
+ * Returns true if at least one segment in the route builder was actually generated
+ * using Snap to Trail (`usedMode === 'trail'` and not an offline/off-trail straight fallback).
+ */
+export function hasTrailGeneratedSegmentInRouteBuilder(
+  segments: ReadonlyArray<RouteBuilderDraftSegment>
+): boolean {
+  return segments.some((seg) => seg.usedMode === 'trail' && !seg.isFallback);
+}
+
 export interface FlattenedRouteBuilderVertex {
   id: string;
   easting: number;

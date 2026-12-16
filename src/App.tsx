@@ -37,6 +37,7 @@ import {
   Hand,
   Ruler,
   X,
+  Camera,
 } from 'lucide-react';
 import {
   ActiveTool,
@@ -137,6 +138,12 @@ import {
   detectIsTouchOrNative,
   isCrosshairPlottingTool,
 } from './components/MobileCrosshairPlottingBar';
+import { TrailFieldSafetyWarningCard } from './components/TrailFieldSafetyWarningCard';
+import {
+  deleteWaypointPhotos,
+  deleteWaypointPhotosBatch,
+  clearAllWaypointPhotos,
+} from './services/waypointPhotoStorage';
 import {
   MobileFloatingZoomHud,
   MobileFloatingZoomHudHandle,
@@ -256,6 +263,7 @@ import {
   flattenRouteBuilderStateToVertices,
   buildSnappedNavTurnPoints,
   shouldIgnoreMicroAnchorTap,
+  hasTrailGeneratedSegmentInRouteBuilder,
   MIN_ROUTE_ANCHOR_SPACING_METERS,
 } from './services/routingService';
 import {
@@ -494,6 +502,7 @@ export default function App() {
           [activeMapItem.id]: existing.filter((item) => item.id !== id),
         };
       });
+      void deleteWaypointPhotos(id);
     },
     [activeMapItem]
   );
@@ -563,6 +572,8 @@ export default function App() {
   const [isRouteBuilderSegmentLoading, setIsRouteBuilderSegmentLoading] = useState<boolean>(false);
   const [routeBuilderFallbackToast, setRouteBuilderFallbackToast] = useState<string | null>(null);
   const routeBuilderFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [isTrailSafetyWarningOpen, setIsTrailSafetyWarningOpen] = useState<boolean>(false);
+  const hasShownTrailSafetyWarningInSessionRef = useRef<boolean>(false);
   const [draftRouteSlopeSegments, setDraftRouteSlopeSegments] = useState<DrawnRouteSlopeSegment[]>(
     []
   );
@@ -871,13 +882,17 @@ export default function App() {
     setMapLandmarksByMapId(blank.vectors.mapLandmarksByMapId);
     setDraftRoutePoints([]);
     setDraftAreaPoints([]);
+    hasShownTrailSafetyWarningInSessionRef.current = false;
+    setIsTrailSafetyWarningOpen(false);
     setSelectedRouteId(null);
     setSelectedAreaId(null);
     setCutSelection(null);
     setPendingWaypointUtm(null);
+    setPendingWaypointId(null);
     setRulerData(null);
     setRomerState((prev) => ({ ...prev, visible: false }));
     setLayers(getInitialLayerConfig());
+    void clearAllWaypointPhotos();
     setCanvasCadToast('✓ Proyek Baru (New Project): Kanvas telah dibersihkan.');
   }, [cancelFlyTo]);
 
@@ -3637,6 +3652,7 @@ export default function App() {
       } else {
         setKmlFeatures((prev) => prev.filter((kf) => kf.id !== waypointId));
       }
+      void deleteWaypointPhotos(waypointId);
       setSelectedWaypointId(null);
       setCanvasCadToast('Waypoint berhasil dihapus dari peta.');
     },
@@ -4803,6 +4819,15 @@ export default function App() {
           setRouteBuilderSegmentState(nextState);
           setDraftRoutePoints(flattenRouteBuilderStateToVertices(nextState));
 
+          if (
+            res.usedMode === 'trail' &&
+            !res.isFallback &&
+            !hasShownTrailSafetyWarningInSessionRef.current
+          ) {
+            hasShownTrailSafetyWarningInSessionRef.current = true;
+            setIsTrailSafetyWarningOpen(true);
+          }
+
           if (res.isFallback && res.fallbackReason) {
             showRouteBuilderFallbackToast(res.fallbackReason);
           }
@@ -4986,6 +5011,12 @@ export default function App() {
       slopeSummary: initialSummary,
       createdAt: new Date().toISOString(),
     };
+    const hasTrailGeneratedSegment = hasTrailGeneratedSegmentInRouteBuilder(
+      routeBuilderSegmentStateRef.current.segments
+    );
+    const shouldShowTrailWarningOnFinish =
+      hasTrailGeneratedSegment && !hasShownTrailSafetyWarningInSessionRef.current;
+
     setLayers((prev) => ({ ...prev, showKmlVectors: true }));
     setRoutes((prev) => [created, ...prev]);
     // Do NOT auto-select or auto-open Elevation Profile upon finishing drawing a route
@@ -5003,6 +5034,11 @@ export default function App() {
     setCanvasCadToast(
       `Rute "${created.name}" disimpan (${created.points.length} titik segmen garis, panjang ${m.totalDistanceMeters.toFixed(0)} m).`
     );
+
+    if (shouldShowTrailWarningOnFinish) {
+      setIsTrailSafetyWarningOpen(true);
+    }
+    hasShownTrailSafetyWarningInSessionRef.current = false;
 
     // Ensure full DEM slope analysis is computed and attached to the saved route
     void computeDrawnRouteSlopeAnalysis({
@@ -5199,12 +5235,15 @@ export default function App() {
 
   const handleCrosshairUndoPoint = useCallback(() => {
     if (activeTool === 'add_waypoint') {
-      setStagedSessionWaypointIds((prev) => {
-        if (prev.length === 0) return prev;
-        const lastWpId = prev[prev.length - 1];
-        setCustomWaypoints((wps) => wps.filter((w) => w.id !== lastWpId));
-        return prev.slice(0, -1);
-      });
+      const lastWpId = stagedSessionWaypointIds[stagedSessionWaypointIds.length - 1];
+      if (!lastWpId) return;
+      const nextStaged = stagedSessionWaypointIds.slice(0, -1);
+      setCustomWaypoints((wps) => wps.filter((w) => w.id !== lastWpId));
+      setStagedSessionWaypointIds(nextStaged);
+      setPendingWaypointId((prevPending) =>
+        prevPending === lastWpId ? nextStaged[nextStaged.length - 1] ?? null : prevPending
+      );
+      void deleteWaypointPhotos(lastWpId);
       return;
     }
 
@@ -5216,17 +5255,19 @@ export default function App() {
     if (activeTool === 'draw_area') {
       setDraftAreaPoints((prev) => prev.slice(0, -1));
     }
-  }, [activeTool, handleUndoDraftRouteSegment]);
+  }, [activeTool, stagedSessionWaypointIds, handleUndoDraftRouteSegment]);
 
   const handleCrosshairCancelPlotting = useCallback(() => {
     if (activeTool === 'add_waypoint') {
-      setStagedSessionWaypointIds((prev) => {
-        if (prev.length > 0) {
-          const stagedSet = new Set(prev);
-          setCustomWaypoints((wps) => wps.filter((w) => !stagedSet.has(w.id)));
-        }
-        return [];
-      });
+      if (stagedSessionWaypointIds.length > 0) {
+        const stagedIds = [...stagedSessionWaypointIds];
+        const stagedSet = new Set(stagedIds);
+        setCustomWaypoints((wps) => wps.filter((w) => !stagedSet.has(w.id)));
+        void deleteWaypointPhotosBatch(stagedIds);
+      }
+      setStagedSessionWaypointIds([]);
+      setPendingWaypointId(null);
+      setPendingWaypointUtm(null);
     } else if (activeTool === 'draw_route') {
       routeBuilderRequestSeqRef.current += 1;
       routeBuilderPendingTailRef.current = null;
@@ -5238,6 +5279,8 @@ export default function App() {
       setDraftRoutePoints([]);
       setDraftRouteSlopeSegments([]);
       setDraftRouteSlopeSummary(null);
+      hasShownTrailSafetyWarningInSessionRef.current = false;
+      setIsTrailSafetyWarningOpen(false);
     } else if (activeTool === 'draw_area') {
       setDraftAreaPoints([]);
     }
@@ -5247,7 +5290,7 @@ export default function App() {
     setSelectedAreaId(null);
     setActiveTool('pan');
     setCanvasCadToast(null);
-  }, [activeTool]);
+  }, [activeTool, stagedSessionWaypointIds]);
   cancelActiveCrosshairPlottingRef.current = handleCrosshairCancelPlotting;
 
   const handleCrosshairFinishPlotting = useCallback(() => {
@@ -5255,6 +5298,8 @@ export default function App() {
       if (stagedSessionWaypointIds.length < 1) return;
       const committedCount = stagedSessionWaypointIds.length;
       setStagedSessionWaypointIds([]);
+      setPendingWaypointId(null);
+      setPendingWaypointUtm(null);
       setSelectedWaypointId(null);
       setSelectedTrackId(null);
       setSelectedAreaId(null);
@@ -5661,6 +5706,7 @@ export default function App() {
         const d = calculateUtmDistance(pt.easting, pt.northing, wp.utmEasting, wp.utmNorthing);
         if (d < pointEraseRadius) {
           setCustomWaypoints((prev) => prev.filter((item) => item.id !== wp.id));
+          void deleteWaypointPhotos(wp.id);
           setCanvasCadToast(`ERASE: Waypoint "${wp.name}" dihapus.`);
           return;
         }
@@ -6221,6 +6267,8 @@ export default function App() {
                       setDraftRoutePoints([]);
                       setDraftRouteSlopeSegments([]);
                       setDraftRouteSlopeSummary(null);
+                      hasShownTrailSafetyWarningInSessionRef.current = false;
+                      setIsTrailSafetyWarningOpen(false);
                       setActiveTool('pan');
                       setCanvasCadToast(null);
                     }}
@@ -6716,6 +6764,7 @@ export default function App() {
               } else {
                 handleDeleteLandmark(wp.id);
               }
+              void deleteWaypointPhotos(wp.id);
               setCanvasCadToast(`Titik "${wp.name}" dihapus dari peta.`);
             }}
             onQuickDeleteRoute={(routeId) => {
@@ -6728,6 +6777,7 @@ export default function App() {
             }}
             onQuickDeleteKmlFeature={(featId) => {
               setKmlFeatures((prev) => prev.filter((f) => f.id !== featId));
+              void deleteWaypointPhotos(featId);
               setCanvasCadToast('Objek Impor KML dihapus dari peta.');
             }}
             onSummonProtractorAt={
@@ -6817,6 +6867,19 @@ export default function App() {
               <MobileCrosshairPlottingBar
                 activeTool={activeTool}
                 stagedWaypointCount={stagedSessionWaypointIds.length}
+                activeStagedWaypointId={
+                  stagedSessionWaypointIds.length > 0
+                    ? stagedSessionWaypointIds[stagedSessionWaypointIds.length - 1]
+                    : null
+                }
+                activeStagedWaypointName={
+                  stagedSessionWaypointIds.length > 0
+                    ? customWaypoints.find(
+                        (w) =>
+                          w.id === stagedSessionWaypointIds[stagedSessionWaypointIds.length - 1]
+                      )?.name ?? null
+                    : null
+                }
                 routePointCount={
                   routeBuilderSegmentState.originAnchor
                     ? 1 + routeSegments.length
@@ -7447,6 +7510,20 @@ export default function App() {
                       <MapPin className="w-3 h-3" />
                       <span>Tabel Manajemen & Edit Koordinat ({combinedWaypoints.length})</span>
                     </button>
+                    {pendingWaypointId && (
+                      <button
+                        type="button"
+                        data-testid="desktop-add-waypoint-photo-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleOpenFeatureManager('waypoints');
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-bold text-[11px] flex items-center gap-1 shadow-xs"
+                      >
+                        <Camera className="w-3 h-3" />
+                        <span>Foto WP</span>
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -7872,6 +7949,25 @@ export default function App() {
             )}
           </TacticalMapCanvas>
           </MapErrorBoundary>
+
+          {!isPrintModeActive && !isCropPrintModalOpen && (
+            <TrailFieldSafetyWarningCard
+              isOpen={isTrailSafetyWarningOpen}
+              onClose={() => setIsTrailSafetyWarningOpen(false)}
+              bottomOffsetClassName={
+                isTouchOrNative && isCrosshairPlottingTool(activeTool)
+                  ? 'bottom-[116px]'
+                  : !selectedSavedRoute &&
+                    activeElevationProfile &&
+                    (activeElevationProfile.isRouteBuilderMode ||
+                      activeElevationProfile.isNavigateToMode)
+                  ? isElevationSheetExpanded
+                    ? 'bottom-[196px]'
+                    : 'bottom-14'
+                  : 'bottom-3 sm:bottom-4'
+              }
+            />
+          )}
         </div>
 
         {/* Desktop Sidebar (Optional Dock, only visible if explicitly toggled) */}
@@ -8064,9 +8160,10 @@ export default function App() {
         onUpdateCustomWaypoint={(wp) =>
           setCustomWaypoints((prev) => prev.map((item) => (item.id === wp.id ? wp : item)))
         }
-        onDeleteCustomWaypoint={(id) =>
-          setCustomWaypoints((prev) => prev.filter((item) => item.id !== id))
-        }
+        onDeleteCustomWaypoint={(id) => {
+          setCustomWaypoints((prev) => prev.filter((item) => item.id !== id));
+          void deleteWaypointPhotos(id);
+        }}
         onAddLandmark={handleAddLandmark}
         onUpdateLandmark={handleUpdateLandmark}
         onDeleteLandmark={handleDeleteLandmark}

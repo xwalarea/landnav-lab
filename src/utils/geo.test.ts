@@ -17195,6 +17195,287 @@ test('198. BIG RBI Cloudflare Worker proxy tile routing & APK resilience: proxy 
   }
 });
 
+test('199. Trail Field Safety Warning triggers only for non-fallback Trail segments and matches exact Indonesian warning copy', async () => {
+  const {
+    hasTrailGeneratedSegmentInRouteBuilder,
+  } = await import('../services/routingService');
+  const {
+    TRAIL_FIELD_SAFETY_WARNING_TITLE,
+    TRAIL_FIELD_SAFETY_WARNING_MESSAGE,
+    TRAIL_FIELD_SAFETY_WARNING_CLOSE_LABEL,
+  } = await import('../components/TrailFieldSafetyWarningCard');
+
+  const a0 = { id: 'a0', lat: -7.752, lng: 112.581, easting: 674300, northing: 9142700 };
+  const a1 = { id: 'a1', lat: -7.749, lng: 112.584, easting: 674630, northing: 9143030 };
+
+  assert.equal(hasTrailGeneratedSegmentInRouteBuilder([]), false);
+  assert.equal(
+    hasTrailGeneratedSegmentInRouteBuilder([
+      {
+        id: 'seg-straight',
+        segmentIndex: 1,
+        startAnchor: a0,
+        endAnchor: a1,
+        requestedMode: 'straight',
+        usedMode: 'straight',
+        isFallback: false,
+        points: [a0, a1],
+      },
+    ]),
+    false
+  );
+  assert.equal(
+    hasTrailGeneratedSegmentInRouteBuilder([
+      {
+        id: 'seg-road',
+        segmentIndex: 1,
+        startAnchor: a0,
+        endAnchor: a1,
+        requestedMode: 'road',
+        usedMode: 'road',
+        isFallback: false,
+        points: [a0, a1],
+      },
+    ]),
+    false
+  );
+  assert.equal(
+    hasTrailGeneratedSegmentInRouteBuilder([
+      {
+        id: 'seg-trail-fallback',
+        segmentIndex: 1,
+        startAnchor: a0,
+        endAnchor: a1,
+        requestedMode: 'trail',
+        usedMode: 'straight',
+        isFallback: true,
+        points: [a0, a1],
+      },
+    ]),
+    false
+  );
+  assert.equal(
+    hasTrailGeneratedSegmentInRouteBuilder([
+      {
+        id: 'seg-trail-ok',
+        segmentIndex: 1,
+        startAnchor: a0,
+        endAnchor: a1,
+        requestedMode: 'trail',
+        usedMode: 'trail',
+        isFallback: false,
+        points: [a0, a1],
+      },
+    ]),
+    true
+  );
+
+  assert.equal(TRAIL_FIELD_SAFETY_WARNING_TITLE, 'Peringatan Jalur Trail');
+  assert.equal(
+    TRAIL_FIELD_SAFETY_WARNING_MESSAGE,
+    'Sebagian rute atau jalur yang di-generate melalui fitur "Trail" berasal dari data peta lama dan di lapangan bisa saja sudah tertutup semak, longsor, atau hilang. Selalu verifikasi kondisi medan secara langsung dan siapkan navigasi cadangan.'
+  );
+  assert.equal(TRAIL_FIELD_SAFETY_WARNING_CLOSE_LABEL, 'Tutup');
+
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const appCode = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.ok(appCode.includes('TrailFieldSafetyWarningCard'));
+  assert.ok(appCode.includes('hasShownTrailSafetyWarningInSessionRef'));
+  assert.ok(appCode.includes('hasTrailGeneratedSegmentInRouteBuilder'));
+});
+
+test('200. Waypoint Photo Documentation: HD scaling, offline local/native persistence, deletion cleanup, and UI wiring', async () => {
+  const {
+    WAYPOINT_PHOTO_MAX_LONG_EDGE_PX,
+    WAYPOINT_PHOTO_JPEG_QUALITY,
+    WAYPOINT_PHOTO_NATIVE_DIR,
+    computeHdScaledDimensions,
+    formatPhotoSizeLabel,
+    saveWaypointPhoto,
+    getWaypointPhotos,
+    getWaypointPhotoCountsMap,
+    deleteWaypointPhoto,
+    deleteWaypointPhotos,
+    deleteWaypointPhotosBatch,
+    clearAllWaypointPhotos,
+    setWaypointPhotoStorageTestHooks,
+  } = await import('../services/waypointPhotoStorage');
+  const { Directory } = await import('@capacitor/filesystem');
+
+  assert.equal(WAYPOINT_PHOTO_MAX_LONG_EDGE_PX, 1920);
+  assert.equal(WAYPOINT_PHOTO_JPEG_QUALITY, 0.84);
+
+  // 1) HD proportional scaling checks (max 1920px longest edge, no upscale)
+  assert.deepEqual(computeHdScaledDimensions(4000, 3000), { width: 1920, height: 1440 });
+  assert.deepEqual(computeHdScaledDimensions(3000, 4000), { width: 1440, height: 1920 });
+  assert.deepEqual(computeHdScaledDimensions(1280, 720), { width: 1280, height: 720 });
+  assert.equal(formatPhotoSizeLabel(153600), '150 KB');
+
+  // 2) Offline persistence + Capacitor native Directory.Data mirroring + cleanup
+  const nativeFiles = new Map<string, string>();
+  const mockFs = {
+    writeFile: async ({
+      path: p,
+      data,
+      directory,
+    }: {
+      path: string;
+      data: string;
+      directory: unknown;
+    }) => {
+      assert.equal(directory, Directory.Data);
+      nativeFiles.set(p, data);
+    },
+    readFile: async ({ path: p, directory }: { path: string; directory: unknown }) => {
+      assert.equal(directory, Directory.Data);
+      const data = nativeFiles.get(p);
+      if (!data) throw new Error('Not found');
+      return { data };
+    },
+    readdir: async ({ path: dir, directory }: { path: string; directory: unknown }) => {
+      assert.equal(directory, Directory.Data);
+      const prefix = `${dir}/`;
+      const files = Array.from(nativeFiles.keys())
+        .filter((k) => k.startsWith(prefix))
+        .map((k) => k.slice(prefix.length));
+      return { files };
+    },
+    deleteFile: async ({ path: p, directory }: { path: string; directory: unknown }) => {
+      assert.equal(directory, Directory.Data);
+      nativeFiles.delete(p);
+    },
+    rmdir: async ({ path: dir, directory }: { path: string; directory: unknown }) => {
+      assert.equal(directory, Directory.Data);
+      const prefix = `${dir}/`;
+      for (const k of Array.from(nativeFiles.keys())) {
+        if (k === dir || k.startsWith(prefix)) {
+          nativeFiles.delete(k);
+        }
+      }
+    },
+  };
+
+  setWaypointPhotoStorageTestHooks({
+    isNativePlatform: true,
+    filesystemAdapter: mockFs,
+  });
+
+  try {
+    await clearAllWaypointPhotos();
+
+    const p1 = await saveWaypointPhoto({
+      waypointId: 'wp-test-5',
+      blob: new Blob(['fake-jpeg-camera-1'], { type: 'image/jpeg' }),
+      width: 1920,
+      height: 1080,
+      fileName: 'wp5-cam.jpg',
+      source: 'camera',
+      capturedAt: '2026-12-15T10:00:00.000Z',
+    });
+    const p2 = await saveWaypointPhoto({
+      waypointId: 'wp-test-5',
+      blob: new Blob(['fake-jpeg-file-2'], { type: 'image/jpeg' }),
+      width: 1080,
+      height: 1920,
+      fileName: 'wp5-file.jpg',
+      source: 'file',
+      capturedAt: '2026-12-15T10:05:00.000Z',
+    });
+    await saveWaypointPhoto({
+      waypointId: 'wp-test-6',
+      blob: new Blob(['fake-jpeg-6'], { type: 'image/jpeg' }),
+      width: 1600,
+      height: 1200,
+      fileName: 'wp6.jpg',
+      source: 'file',
+    });
+
+    assert.equal(
+      nativeFiles.has(`${WAYPOINT_PHOTO_NATIVE_DIR}/wp-test-5/${p1.id}.json`),
+      true
+    );
+
+    const wp5Photos = await getWaypointPhotos('wp-test-5');
+    assert.equal(wp5Photos.length, 2);
+    assert.equal(wp5Photos[0].source, 'camera');
+    assert.equal(wp5Photos[1].source, 'file');
+
+    const countsBefore = await getWaypointPhotoCountsMap();
+    assert.equal(countsBefore['wp-test-5'], 2);
+    assert.equal(countsBefore['wp-test-6'], 1);
+
+    // Delete single photo
+    await deleteWaypointPhoto(p1.id, 'wp-test-5');
+    assert.equal((await getWaypointPhotos('wp-test-5')).length, 1);
+    assert.equal(
+      nativeFiles.has(`${WAYPOINT_PHOTO_NATIVE_DIR}/wp-test-5/${p1.id}.json`),
+      false
+    );
+    assert.equal(
+      nativeFiles.has(`${WAYPOINT_PHOTO_NATIVE_DIR}/wp-test-5/${p2.id}.json`),
+      true
+    );
+
+    // Delete all photos for a deleted waypoint
+    await deleteWaypointPhotos('wp-test-5');
+    assert.equal((await getWaypointPhotos('wp-test-5')).length, 0);
+    assert.equal(
+      Array.from(nativeFiles.keys()).some((k) => k.includes('wp-test-5')),
+      false
+    );
+    assert.equal((await getWaypointPhotos('wp-test-6')).length, 1);
+
+    // Batch cleanup
+    await deleteWaypointPhotosBatch(['wp-test-6']);
+    assert.equal((await getWaypointPhotos('wp-test-6')).length, 0);
+    assert.equal(nativeFiles.size, 0);
+  } finally {
+    await clearAllWaypointPhotos();
+    setWaypointPhotoStorageTestHooks({
+      isNativePlatform: null,
+      filesystemAdapter: null,
+    });
+  }
+
+  // 3) UI & App wiring + zero-regression verification
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const galleryCode = fs.readFileSync(
+    path.join(process.cwd(), 'src/components/WaypointPhotoGallery.tsx'),
+    'utf8'
+  );
+  const bottomSheetCode = fs.readFileSync(
+    path.join(process.cwd(), 'src/components/WaypointBottomSheet.tsx'),
+    'utf8'
+  );
+  const crosshairBarCode = fs.readFileSync(
+    path.join(process.cwd(), 'src/components/MobileCrosshairPlottingBar.tsx'),
+    'utf8'
+  );
+  const managerModalCode = fs.readFileSync(
+    path.join(process.cwd(), 'src/components/TacticalFeatureManagerModal.tsx'),
+    'utf8'
+  );
+  const appCode = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
+
+  assert.ok(galleryCode.includes('accept="image/*"'));
+  assert.ok(galleryCode.includes('capture="environment"'));
+  assert.ok(galleryCode.includes('compressImageFileToHdJpeg'));
+  assert.ok(bottomSheetCode.includes('<WaypointPhotoGallery'));
+  assert.ok(crosshairBarCode.includes('crosshair-waypoint-photo-toggle-btn'));
+  assert.ok(crosshairBarCode.includes('<WaypointPhotoGallery'));
+  assert.ok(crosshairBarCode.includes('Batal'));
+  assert.ok(crosshairBarCode.includes('Undo'));
+  assert.ok(crosshairBarCode.includes('+ Titik'));
+  assert.ok(crosshairBarCode.includes('Selesai'));
+  assert.ok(managerModalCode.includes('<WaypointPhotoGallery'));
+  assert.ok(appCode.includes('deleteWaypointPhotos'));
+  assert.ok(appCode.includes('deleteWaypointPhotosBatch'));
+  assert.ok(appCode.includes('clearAllWaypointPhotos'));
+  assert.ok(appCode.includes('activeStagedWaypointId'));
+});
+
 
 
 

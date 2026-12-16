@@ -27,6 +27,7 @@ import {
   formatCoordinates,
   CoordinateDisplayFormat,
 } from '../services/settingsService';
+import { WaypointPhotoGallery } from './WaypointPhotoGallery';
 
 export interface WaypointBottomSheetDisplayInfo {
   lat: number;
@@ -509,6 +510,12 @@ export const WaypointBottomSheet: React.FC<WaypointBottomSheetProps> = ({
             </div>
           )}
 
+          <WaypointPhotoGallery
+            waypointId={waypoint.id}
+            waypointLabel={draftName.trim() || waypoint.name}
+            compact
+          />
+
           <div className="flex items-center justify-end gap-2">
             <button
               type="button"
@@ -613,6 +620,14 @@ export const WaypointBottomSheet: React.FC<WaypointBottomSheetProps> = ({
               : 'Tidak ada catatan tambahan.'}
           </p>
         </div>
+
+        {!isEditing && (
+          <WaypointPhotoGallery
+            waypointId={waypoint.id}
+            waypointLabel={waypoint.name}
+            compact
+          />
+        )}
       </div>
 
       {/* 3. QUICK ACTION ROW (4 BUTTONS): Fokus Peta | Edit | Salin / Bagikan | Hapus */}

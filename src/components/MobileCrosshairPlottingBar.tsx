@@ -1,7 +1,13 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 import { Capacitor } from '@capacitor/core';
+import { Camera, X } from 'lucide-react';
 import { ActiveTool } from '../types/map';
 import { RoutingMode } from '../services/routingService';
+import { WaypointPhotoGallery } from './WaypointPhotoGallery';
+import {
+  getWaypointPhotos,
+  WAYPOINT_PHOTOS_CHANGED_EVENT,
+} from '../services/waypointPhotoStorage';
 
 export type CrosshairPlottingMode = 'waypoint' | 'route' | 'area';
 
@@ -229,6 +235,8 @@ export function resolveVisualCrosshairContainerPoint(
 export interface MobileCrosshairPlottingBarProps {
   activeTool: ActiveTool;
   stagedWaypointCount: number;
+  activeStagedWaypointId?: string | null;
+  activeStagedWaypointName?: string | null;
   routePointCount: number;
   routeDistanceMeters: number;
   areaPointCount: number;
@@ -244,6 +252,8 @@ export interface MobileCrosshairPlottingBarProps {
 const MobileCrosshairPlottingBarComponent: React.FC<MobileCrosshairPlottingBarProps> = ({
   activeTool,
   stagedWaypointCount,
+  activeStagedWaypointId = null,
+  activeStagedWaypointName = null,
   routePointCount,
   routeDistanceMeters,
   areaPointCount,
@@ -255,6 +265,9 @@ const MobileCrosshairPlottingBarComponent: React.FC<MobileCrosshairPlottingBarPr
   onAddPointAtCrosshair,
   onFinish,
 }) => {
+  const [isWaypointPhotoDrawerOpen, setIsWaypointPhotoDrawerOpen] = useState(false);
+  const [stagedPhotoCount, setStagedPhotoCount] = useState(0);
+
   const barState = computeCrosshairPlottingBarState({
     activeTool,
     stagedWaypointCount,
@@ -262,6 +275,36 @@ const MobileCrosshairPlottingBarComponent: React.FC<MobileCrosshairPlottingBarPr
     routeDistanceMeters,
     areaPointCount,
   });
+
+  useEffect(() => {
+    if (barState.mode !== 'waypoint' || !activeStagedWaypointId) {
+      setIsWaypointPhotoDrawerOpen(false);
+      setStagedPhotoCount(0);
+      return;
+    }
+    let cancelled = false;
+    const syncCount = () => {
+      void getWaypointPhotos(activeStagedWaypointId)
+        .then((list) => {
+          if (!cancelled) {
+            setStagedPhotoCount(list.length);
+          }
+        })
+        .catch(() => null);
+    };
+    syncCount();
+    const handleChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ waypointId?: string }>).detail;
+      if (!detail?.waypointId || detail.waypointId === activeStagedWaypointId) {
+        syncCount();
+      }
+    };
+    window.addEventListener(WAYPOINT_PHOTOS_CHANGED_EVENT, handleChanged);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(WAYPOINT_PHOTOS_CHANGED_EVENT, handleChanged);
+    };
+  }, [barState.mode, activeStagedWaypointId]);
 
   if (!barState.isActive || !barState.mode) {
     return null;
@@ -292,6 +335,36 @@ const MobileCrosshairPlottingBarComponent: React.FC<MobileCrosshairPlottingBarPr
       onTouchEnd={(e) => e.stopPropagation()}
       className="absolute bottom-2.5 left-1/2 -translate-x-1/2 w-[calc(100%-16px)] max-w-[388px] z-[1000] pointer-events-auto bg-slate-950 border border-slate-700 text-slate-100 rounded-2xl shadow-2xl px-3 py-2.5 select-none"
     >
+      {/* Compact Waypoint Photo Drawer anchored cleanly above the crosshair plotting bar */}
+      {isWaypointPhotoDrawerOpen &&
+        barState.mode === 'waypoint' &&
+        activeStagedWaypointId && (
+          <div
+            data-testid="crosshair-waypoint-photo-drawer"
+            className="absolute bottom-full mb-2 left-0 right-0 max-h-[45vh] overflow-y-auto rounded-2xl bg-slate-950 border border-amber-500/60 shadow-2xl p-2.5 space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2 px-0.5">
+              <span className="text-xs font-bold text-amber-300 truncate">
+                Foto {activeStagedWaypointName || 'Waypoint Aktif'}
+              </span>
+              <button
+                type="button"
+                data-testid="crosshair-waypoint-photo-drawer-close"
+                aria-label="Tutup Panel Foto Waypoint"
+                onClick={() => setIsWaypointPhotoDrawerOpen(false)}
+                className="p-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <WaypointPhotoGallery
+              waypointId={activeStagedWaypointId}
+              waypointLabel={activeStagedWaypointName || undefined}
+              compact
+              onPhotoCountChange={setStagedPhotoCount}
+            />
+          </div>
+        )}
       {/* Top compact status line */}
       <div className="flex items-center justify-between gap-2 mb-2 px-0.5">
         <div className="flex items-center gap-1.5 min-w-0">
@@ -324,6 +397,23 @@ const MobileCrosshairPlottingBarComponent: React.FC<MobileCrosshairPlottingBarPr
             <span aria-hidden="true">{routingModeMeta.icon}</span>
             <span>{routingModeMeta.label}</span>
           </button>
+        ) : barState.mode === 'waypoint' && activeStagedWaypointId ? (
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-testid="crosshair-waypoint-photo-toggle-btn"
+              aria-expanded={isWaypointPhotoDrawerOpen}
+              onClick={() => setIsWaypointPhotoDrawerOpen((prev) => !prev)}
+              className={`h-6 px-2 rounded-lg border text-[10.5px] font-bold leading-none inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors ${
+                isWaypointPhotoDrawerOpen || stagedPhotoCount > 0
+                  ? 'bg-amber-500/20 border-amber-400 text-amber-300'
+                  : 'bg-slate-900 hover:bg-slate-800 border-slate-600 text-amber-300'
+              }`}
+            >
+              <Camera className="w-3 h-3 shrink-0" />
+              <span>Foto{stagedPhotoCount > 0 ? ` (${stagedPhotoCount})` : ''}</span>
+            </button>
+          </div>
         ) : (
           <span className="text-[10px] font-mono text-slate-400 shrink-0">
             {isRouteSegmentLoading ? 'Memproses...' : 'Bidik Crosshair'}

@@ -18,7 +18,15 @@ import {
   Database,
   FileCode2,
   Edit3,
+  Camera,
 } from 'lucide-react';
+import { WaypointPhotoGallery } from './WaypointPhotoGallery';
+import {
+  PendingWaypointPhotoDraft,
+  saveWaypointPhoto,
+  getWaypointPhotoCountsMap,
+  WAYPOINT_PHOTOS_CHANGED_EVENT,
+} from '../services/waypointPhotoStorage';
 import {
   ActiveTool,
   MapWaypoint,
@@ -192,6 +200,48 @@ export const TacticalFeatureManagerModal: React.FC<TacticalFeatureManagerModalPr
   const [dmsLatInput, setDmsLatInput] = useState<string>('7° 42\' 18.0" S');
   const [dmsLonInput, setDmsLonInput] = useState<string>('112° 34\' 04.8" E');
   const [statusToast, setStatusToast] = useState<string | null>(null);
+  const [pendingManualWpPhotos, setPendingManualWpPhotos] = useState<PendingWaypointPhotoDraft[]>([]);
+  const [waypointPhotoCounts, setWaypointPhotoCounts] = useState<Record<string, number>>({});
+
+  // Load waypoint photo counts for Data list badges when modal opens or photos change
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    const refreshCounts = async () => {
+      try {
+        const counts = await getWaypointPhotoCountsMap();
+        if (!cancelled) setWaypointPhotoCounts(counts);
+      } catch {
+        // Ignore count load failure
+      }
+    };
+    void refreshCounts();
+    const handleChanged = () => {
+      void refreshCounts();
+    };
+    window.addEventListener(WAYPOINT_PHOTOS_CHANGED_EVENT, handleChanged);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(WAYPOINT_PHOTOS_CHANGED_EVENT, handleChanged);
+    };
+  }, [isOpen]);
+
+  const clearPendingManualWpPhotos = (revokeUrls: boolean = true) => {
+    setPendingManualWpPhotos((prev) => {
+      if (revokeUrls) {
+        prev.forEach((d) => {
+          if (d.previewUrl && d.previewUrl.startsWith('blob:')) {
+            try {
+              URL.revokeObjectURL(d.previewUrl);
+            } catch {
+              // ignore
+            }
+          }
+        });
+      }
+      return [];
+    });
+  };
 
   // Automatically open the compact Manual Coordinate Input modal when user taps map with +WP tool
   useEffect(() => {
@@ -428,6 +478,26 @@ export const TacticalFeatureManagerModal: React.FC<TacticalFeatureManagerModalPr
         `✓ Titik "${cleanName}" disimpan (${Math.round(easting)}mE, ${Math.round(northing)}mN).`
       );
 
+      if (pendingManualWpPhotos.length > 0) {
+        const draftsToPersist = [...pendingManualWpPhotos];
+        void Promise.all(
+          draftsToPersist.map((draft) =>
+            saveWaypointPhoto({
+              waypointId: uniqueId,
+              blob: draft.blob,
+              width: draft.width,
+              height: draft.height,
+              sizeBytes: draft.sizeBytes,
+              originalSizeBytes: draft.originalSizeBytes,
+              fileName: draft.fileName,
+              source: draft.source,
+              capturedAt: draft.capturedAt,
+            })
+          )
+        );
+        clearPendingManualWpPhotos(true);
+      }
+
       if (elev === null) {
         const ll = utmToLatLon(easting, northing, calibration.zone || 49, calibration.hemisphere !== 'N');
         void fetchDemElevationMeters(ll.lat, ll.lon).then((demEle) => {
@@ -443,6 +513,7 @@ export const TacticalFeatureManagerModal: React.FC<TacticalFeatureManagerModalPr
     setWpName('');
     setWpElevation('');
     setWpDescription('');
+    clearPendingManualWpPhotos(true);
     onClearPendingWaypointUtm();
     setIsManualCoordModalOpen(false);
   };
@@ -1152,6 +1223,17 @@ export const TacticalFeatureManagerModal: React.FC<TacticalFeatureManagerModalPr
                               >
                                 {item.name}
                               </span>
+                              {item.kind === 'point' &&
+                                item.waypoint &&
+                                (waypointPhotoCounts[item.waypoint.id] || 0) > 0 && (
+                                  <span
+                                    data-testid={`gaia-data-waypoint-photo-badge-${item.waypoint.id}`}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-500/35 text-sky-300 text-[10px] font-bold shrink-0"
+                                  >
+                                    <Camera className="w-2.5 h-2.5" />
+                                    <span>{waypointPhotoCounts[item.waypoint.id]}</span>
+                                  </span>
+                                )}
                             </div>
                             <p
                               data-testid={`gaia-data-item-metadata-${item.id}`}
@@ -1276,17 +1358,35 @@ export const TacticalFeatureManagerModal: React.FC<TacticalFeatureManagerModalPr
                             </button>
 
                             {item.kind === 'point' && item.waypoint && (
-                              <button
-                                type="button"
-                                data-testid="gaia-data-row-action-edit"
-                                onClick={() =>
-                                  handleOpenEditWaypointModal(item.waypoint!, Boolean(item.isLandmark))
-                                }
-                                className="px-3 py-1.5 rounded-lg bg-amber-600/90 hover:bg-amber-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
-                              >
-                                <Edit3 className="w-3.5 h-3.5" />
-                                <span>Ubah Nama / Edit</span>
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  data-testid="gaia-data-row-action-edit"
+                                  onClick={() =>
+                                    handleOpenEditWaypointModal(item.waypoint!, Boolean(item.isLandmark))
+                                  }
+                                  className="px-3 py-1.5 rounded-lg bg-amber-600/90 hover:bg-amber-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                  <span>Ubah Nama / Edit</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid="gaia-data-row-action-photos"
+                                  onClick={() =>
+                                    handleOpenEditWaypointModal(item.waypoint!, Boolean(item.isLandmark))
+                                  }
+                                  className="px-3 py-1.5 rounded-lg bg-sky-700/80 hover:bg-sky-600 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                                >
+                                  <Camera className="w-3.5 h-3.5" />
+                                  <span>
+                                    Foto
+                                    {(waypointPhotoCounts[item.waypoint.id] || 0) > 0
+                                      ? ` (${waypointPhotoCounts[item.waypoint.id]})`
+                                      : ''}
+                                  </span>
+                                </button>
+                              </>
                             )}
 
                             <button
@@ -1442,7 +1542,7 @@ export const TacticalFeatureManagerModal: React.FC<TacticalFeatureManagerModalPr
           >
             <form
               onSubmit={handleSaveManualWaypoint}
-              className="bg-neutral-900 border border-neutral-700 rounded-2xl shadow-2xl w-full max-w-md p-4 space-y-3.5 text-white"
+              className="bg-neutral-900 border border-neutral-700 rounded-2xl shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto p-4 space-y-3.5 text-white"
             >
               <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
                 <div className="flex items-center gap-2">
@@ -1458,6 +1558,7 @@ export const TacticalFeatureManagerModal: React.FC<TacticalFeatureManagerModalPr
                   onClick={() => {
                     setEditingWaypointId(null);
                     setEditingWaypointIsLandmark(false);
+                    clearPendingManualWpPhotos(true);
                     onClearPendingWaypointUtm();
                     setIsManualCoordModalOpen(false);
                   }}
@@ -1628,12 +1729,41 @@ export const TacticalFeatureManagerModal: React.FC<TacticalFeatureManagerModalPr
                 </button>
               </div>
 
+              {/* Dokumentasi Foto Lapangan Waypoint (Kamera / File Lokal, HD, Offline) */}
+              <div
+                data-testid="manual-waypoint-photo-section"
+                className="rounded-xl bg-neutral-950/60 border border-neutral-800 p-3"
+              >
+                <WaypointPhotoGallery
+                  waypointId={editingWaypointId || pendingWaypointId || null}
+                  waypointLabel={wpName.trim() || undefined}
+                  pendingDrafts={pendingManualWpPhotos}
+                  onAddPendingDraft={(draft) =>
+                    setPendingManualWpPhotos((prev) => [...prev, draft])
+                  }
+                  onRemovePendingDraft={(tempId) =>
+                    setPendingManualWpPhotos((prev) => {
+                      const target = prev.find((d) => d.tempId === tempId);
+                      if (target?.previewUrl?.startsWith('blob:')) {
+                        try {
+                          URL.revokeObjectURL(target.previewUrl);
+                        } catch {
+                          // ignore
+                        }
+                      }
+                      return prev.filter((d) => d.tempId !== tempId);
+                    })
+                  }
+                />
+              </div>
+
               <div className="flex items-center justify-end gap-2 pt-2 border-t border-neutral-800">
                 <button
                   type="button"
                   onClick={() => {
                     setEditingWaypointId(null);
                     setEditingWaypointIsLandmark(false);
+                    clearPendingManualWpPhotos(true);
                     onClearPendingWaypointUtm();
                     setIsManualCoordModalOpen(false);
                   }}
