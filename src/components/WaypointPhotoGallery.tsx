@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Camera,
   FolderOpen,
@@ -8,6 +9,7 @@ import {
   Image as ImageIcon,
   Maximize2,
   Clock,
+  Crown,
 } from 'lucide-react';
 import {
   WaypointPhotoAttachment,
@@ -22,6 +24,14 @@ import {
   formatPhotoSizeLabel,
   formatPhotoTimestamp,
 } from '../services/waypointPhotoStorage';
+import {
+  FREE_MAX_WAYPOINT_PHOTOS,
+  isProActiveSync,
+  canAddWaypointPhoto,
+  useLicenseStatus,
+  openLicenseSettingsPanel,
+} from '../services/licenseService';
+import { ProUpgradeModal } from './LicenseModal';
 
 export interface WaypointPhotoGalleryProps {
   /** Persisted waypoint ID; pass null when staging photos for a brand-new unsaved waypoint */
@@ -57,11 +67,13 @@ export const WaypointPhotoGallery: React.FC<WaypointPhotoGalleryProps> = ({
   compact = false,
   onPhotoCountChange,
 }) => {
+  const { isProActive } = useLicenseStatus();
   const [persistedPhotos, setPersistedPhotos] = useState<WaypointPhotoAttachment[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isCompressing, setIsCompressing] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [previewItem, setPreviewItem] = useState<GalleryDisplayItem | null>(null);
+  const [isProLimitModalOpen, setIsProLimitModalOpen] = useState<boolean>(false);
 
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -115,12 +127,28 @@ export const WaypointPhotoGallery: React.FC<WaypointPhotoGalleryProps> = ({
         return;
       }
 
+      const proNow = isProActiveSync();
+      let currentCount = waypointId
+        ? (await getWaypointPhotos(waypointId)).length
+        : pendingDrafts.length;
+
+      if (!canAddWaypointPhoto(currentCount, proNow)) {
+        setIsProLimitModalOpen(true);
+        return;
+      }
+
       setErrorMsg(null);
       setIsCompressing(true);
+      let blockedExtraByFreeLimit = false;
       try {
         for (const file of files) {
+          if (!canAddWaypointPhoto(currentCount, isProActiveSync())) {
+            blockedExtraByFreeLimit = true;
+            break;
+          }
           if (waypointId) {
             await saveCompressedFileAsWaypointPhoto(waypointId, file, source);
+            currentCount += 1;
           } else if (onAddPendingDraft) {
             const compressed = await compressImageFileToHdJpeg(file, {
               fileName: file.name,
@@ -143,10 +171,14 @@ export const WaypointPhotoGallery: React.FC<WaypointPhotoGalleryProps> = ({
               capturedAt: new Date().toISOString(),
               source,
             });
+            currentCount += 1;
           }
         }
         if (waypointId) {
           await loadPersisted();
+        }
+        if (blockedExtraByFreeLimit) {
+          setIsProLimitModalOpen(true);
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Gagal memproses foto.';
@@ -155,7 +187,7 @@ export const WaypointPhotoGallery: React.FC<WaypointPhotoGalleryProps> = ({
         setIsCompressing(false);
       }
     },
-    [waypointId, onAddPendingDraft, loadPersisted]
+    [waypointId, pendingDrafts.length, onAddPendingDraft, loadPersisted]
   );
 
   const handleDeleteItem = useCallback(
@@ -221,7 +253,7 @@ export const WaypointPhotoGallery: React.FC<WaypointPhotoGalleryProps> = ({
         ref={fileInputRef}
         type="file"
         accept="image/*"
-        multiple
+        multiple={isProActive}
         data-testid="waypoint-photo-file-input"
         onChange={(e) => {
           void handleFilesSelected(e.target.files, 'file');
@@ -241,8 +273,18 @@ export const WaypointPhotoGallery: React.FC<WaypointPhotoGalleryProps> = ({
             data-testid="waypoint-photo-count-badge"
             className="px-1.5 py-0.5 rounded bg-neutral-800 border border-neutral-700 text-[10px] font-mono font-bold text-amber-300 shrink-0"
           >
-            {displayItems.length}
+            {isProActive ? displayItems.length : `${displayItems.length}/${FREE_MAX_WAYPOINT_PHOTOS}`}
           </span>
+          {!isProActive && (
+            <span
+              data-testid="waypoint-photo-free-badge"
+              className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-[9.5px] font-mono font-bold text-amber-300 inline-flex items-center gap-0.5 shrink-0"
+              title="Mode FREE: maks. 1 foto per Waypoint. Aktifkan PRO untuk foto tanpa batas."
+            >
+              <Crown className="w-2.5 h-2.5 shrink-0" />
+              <span>FREE</span>
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
@@ -252,6 +294,10 @@ export const WaypointPhotoGallery: React.FC<WaypointPhotoGalleryProps> = ({
             disabled={isCompressing}
             onClick={(e) => {
               e.stopPropagation();
+              if (!canAddWaypointPhoto(displayItems.length, isProActiveSync())) {
+                setIsProLimitModalOpen(true);
+                return;
+              }
               cameraInputRef.current?.click();
             }}
             className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 active:bg-amber-600 disabled:opacity-60 text-slate-950 font-extrabold text-[11px] flex items-center gap-1 shadow-xs transition-colors cursor-pointer"
@@ -266,6 +312,10 @@ export const WaypointPhotoGallery: React.FC<WaypointPhotoGalleryProps> = ({
             disabled={isCompressing}
             onClick={(e) => {
               e.stopPropagation();
+              if (!canAddWaypointPhoto(displayItems.length, isProActiveSync())) {
+                setIsProLimitModalOpen(true);
+                return;
+              }
               fileInputRef.current?.click();
             }}
             className="px-2.5 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 active:bg-neutral-600 disabled:opacity-60 border border-neutral-700 text-sky-300 font-bold text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
@@ -379,56 +429,72 @@ export const WaypointPhotoGallery: React.FC<WaypointPhotoGalleryProps> = ({
         </div>
       )}
 
-      {/* HD Lightbox Preview Modal */}
-      {previewItem && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Pratinjau Foto Waypoint HD"
-          data-testid="waypoint-photo-lightbox"
-          onClick={(e) => {
-            e.stopPropagation();
-            setPreviewItem(null);
-          }}
-          className="fixed inset-0 z-[1400] bg-black/90 flex flex-col items-center justify-center p-3 sm:p-6"
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-2xl bg-neutral-900 border border-neutral-700 rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[90vh]"
-          >
-            <div className="px-3.5 py-2.5 bg-neutral-950 border-b border-neutral-800 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="text-xs font-bold text-white truncate">
-                  {previewItem.fileName}
-                </div>
-                <div className="text-[10px] font-mono text-neutral-400">
-                  {previewItem.width}×{previewItem.height} •{' '}
-                  {formatPhotoSizeLabel(previewItem.sizeBytes)} •{' '}
-                  {formatPhotoTimestamp(previewItem.capturedAt)}
-                </div>
-              </div>
-              <button
-                type="button"
-                data-testid="waypoint-photo-lightbox-close-btn"
-                onClick={() => setPreviewItem(null)}
-                className="px-2.5 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-xs font-bold flex items-center gap-1 cursor-pointer shrink-0"
+      {/* HD Lightbox Preview Modal (Portal to document.body to avoid transform clipping) */}
+      {previewItem &&
+        (typeof document !== 'undefined' && document.body
+          ? createPortal(
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="Pratinjau Foto Waypoint HD"
+                data-testid="waypoint-photo-lightbox"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setPreviewItem(null);
+                }}
+                className="fixed inset-0 z-[1620] bg-black/90 flex flex-col items-center justify-center p-3 sm:p-6"
               >
-                <X className="w-3.5 h-3.5" />
-                <span>Tutup</span>
-              </button>
-            </div>
-            <div className="flex-1 bg-black flex items-center justify-center overflow-auto p-2">
-              {previewItem.previewUrl && (
-                <img
-                  src={previewItem.previewUrl}
-                  alt={previewItem.fileName}
-                  className="max-w-full max-h-[72vh] object-contain rounded-lg"
-                />
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-full max-w-2xl bg-neutral-900 border border-neutral-700 rounded-2xl overflow-hidden shadow-2xl flex flex-col max-h-[90vh]"
+                >
+                  <div className="px-3.5 py-2.5 bg-neutral-950 border-b border-neutral-800 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-white truncate">
+                        {previewItem.fileName}
+                      </div>
+                      <div className="text-[10px] font-mono text-neutral-400">
+                        {previewItem.width}×{previewItem.height} •{' '}
+                        {formatPhotoSizeLabel(previewItem.sizeBytes)} •{' '}
+                        {formatPhotoTimestamp(previewItem.capturedAt)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="waypoint-photo-lightbox-close-btn"
+                      onClick={() => setPreviewItem(null)}
+                      className="px-2.5 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-xs font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Tutup</span>
+                    </button>
+                  </div>
+                  <div className="flex-1 bg-black flex items-center justify-center overflow-auto p-2">
+                    {previewItem.previewUrl && (
+                      <img
+                        src={previewItem.previewUrl}
+                        alt={previewItem.fileName}
+                        className="max-w-full max-h-[72vh] object-contain rounded-lg"
+                      />
+                    )}
+                  </div>
+                </div>
+              </div>,
+              document.body
+            )
+          : null)}
+
+      {/* PRO Info Dialog when user attempts to add a 2nd photo in FREE mode */}
+      <ProUpgradeModal
+        isOpen={isProLimitModalOpen}
+        onClose={() => setIsProLimitModalOpen(false)}
+        onOpenLicenseModal={() => {
+          setIsProLimitModalOpen(false);
+          openLicenseSettingsPanel();
+        }}
+        title="Batas Foto Waypoint Mode FREE (PRO)"
+        message="Mode FREE hanya mendukung maksimal 1 foto dokumentasi per Waypoint. Aktifkan lisensi PRO di menu Pengaturan → Lisensi Aplikasi untuk menambah lebih banyak foto tanpa menghapus foto yang sudah ada."
+      />
     </div>
   );
 };

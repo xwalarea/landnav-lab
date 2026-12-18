@@ -3,6 +3,7 @@ import { Compass, Crosshair, Map, Globe, Printer, MapPin } from 'lucide-react';
 import { formatDMS, getDatumInfo, calculateGridConvergence } from '../utils/geo';
 import { useSettings, formatCoordinates } from '../services/settingsService';
 import { GeodeticDatum } from '../types/map';
+import type { PrintPaperSize } from '../utils/printLayoutSpec';
 
 interface StatusBarProps {
   cursorUtm: [number, number] | null;
@@ -18,7 +19,7 @@ interface StatusBarProps {
   romerVisible?: boolean;
   onToggleRomer?: () => void;
   isPrintModeActive?: boolean;
-  printPaperSize?: 'A4' | 'A3';
+  printPaperSize?: PrintPaperSize;
   onTogglePrintMode?: () => void;
 }
 

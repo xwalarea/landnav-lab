@@ -43,6 +43,7 @@ import {
   EyeOff,
   Navigation2,
 } from 'lucide-react';
+import { PaperSizeDropdown } from './PaperSizeDropdown';
 import '../utils/leafletRotateSetup';
 import {
   OfflineIndexedDbTileLayer,
@@ -97,6 +98,13 @@ import {
   mergeConsecutiveSlopeColorRuns,
 } from '../utils/tracklogEngine';
 import { useSettings } from '../services/settingsService';
+import {
+  useLicenseStatus,
+  isProActiveSync,
+  isPrintPaperSizeAllowed,
+  openLicenseSettingsPanel,
+} from '../services/licenseService';
+import { ProUpgradeModal } from './LicenseModal';
 import {
   VectorLabelVisibilitySettings,
   loadVectorLabelVisibilitySettings,
@@ -170,6 +178,7 @@ import {
   FixedTacticalPrintScale,
   FIXED_TACTICAL_PRINT_SCALES,
   normalizeFixedTacticalPrintScale,
+  type PrintPaperSize,
   fitMapViewportToPrintBoundingBox,
   detectUtmZoneFromLatLon,
   RightClickedSpatialFeature,
@@ -590,10 +599,10 @@ interface TacticalMapCanvasProps {
   onOpenCropPrintModal?: () => void;
   onOpenFullPrintModal?: (syncState?: MainMapPrintBoxSyncState) => void;
   isPrintModeActive?: boolean;
-  printPaperSize?: 'A4' | 'A3';
+  printPaperSize?: PrintPaperSize;
   printOrientation?: 'landscape' | 'portrait';
   printScaleRatio?: FixedTacticalPrintScale;
-  onChangePrintPaperSize?: (size: 'A4' | 'A3') => void;
+  onChangePrintPaperSize?: (size: PrintPaperSize) => void;
   onChangePrintOrientation?: (orientation: 'landscape' | 'portrait') => void;
   onChangePrintScaleRatio?: (scale: FixedTacticalPrintScale) => void;
   onClosePrintMode?: () => void;
@@ -819,6 +828,8 @@ const TacticalMapCanvasComponent: React.FC<TacticalMapCanvasProps> = ({
   children,
 }) => {
   const { settings, t } = useSettings();
+  const { isProActive } = useLicenseStatus();
+  const [isPrintPaperProModalOpen, setIsPrintPaperProModalOpen] = useState(false);
   const activeUnits = settings.units;
   const containerRef = useRef<HTMLDivElement>(null);
   const centerCrosshairDomRef = useRef<HTMLDivElement>(null);
@@ -1452,7 +1463,7 @@ const TacticalMapCanvasComponent: React.FC<TacticalMapCanvasProps> = ({
   const applyPrintBoxFitBounds = useCallback(
     (
       targetCenterUtm: [number, number],
-      nextPaper: 'A4' | 'A3',
+      nextPaper: PrintPaperSize,
       nextOrient: 'landscape' | 'portrait',
       nextScale: FixedTacticalPrintScale
     ) => {
@@ -8757,7 +8768,7 @@ const TacticalMapCanvasComponent: React.FC<TacticalMapCanvasProps> = ({
               }}
               className="absolute inset-0 w-full h-full block pointer-events-none z-20"
             />
-            {currentRasterSrc && !activeRasterMap?.isOfflineTilePack && (
+            {currentRasterSrc?.trim() && !activeRasterMap?.isOfflineTilePack && (
               <div
                 className="leaflet-pane leaflet-overlay-pane absolute pointer-events-none overflow-hidden"
                 style={{
@@ -8773,7 +8784,7 @@ const TacticalMapCanvasComponent: React.FC<TacticalMapCanvasProps> = ({
               >
                 <img
                   data-testid="leaflet-crisp-image-overlay"
-                  src={currentRasterSrc}
+                  src={currentRasterSrc.trim()}
                   width={imgDim.w}
                   height={imgDim.h}
                   crossOrigin={crispOpts.crossOrigin}
@@ -10655,18 +10666,20 @@ const TacticalMapCanvasComponent: React.FC<TacticalMapCanvasProps> = ({
               {/* Outer Pulsing Sonar Ring */}
               <div className="absolute inset-0 rounded-full bg-blue-500/35 border-2 border-blue-400 animate-ping" />
               {/* Embedded Offline Base64 Tactical Crosshair & Dot SVG */}
-              <img
-                src={markerIconSrc}
-                alt="GPS Tactical Location Marker"
-                data-testid="gps-marker-base64-icon"
-                width={iconWidth}
-                height={iconHeight}
-                style={{
-                  width: `${iconWidth}px`,
-                  height: `${iconHeight}px`,
-                }}
-                className="object-contain select-none pointer-events-none z-10"
-              />
+              {markerIconSrc?.trim() && (
+                <img
+                  src={markerIconSrc.trim()}
+                  alt="GPS Tactical Location Marker"
+                  data-testid="gps-marker-base64-icon"
+                  width={iconWidth}
+                  height={iconHeight}
+                  style={{
+                    width: `${iconWidth}px`,
+                    height: `${iconHeight}px`,
+                  }}
+                  className="object-contain select-none pointer-events-none z-10"
+                />
+              )}
             </div>
           </div>
         );
@@ -12846,55 +12859,33 @@ const TacticalMapCanvasComponent: React.FC<TacticalMapCanvasProps> = ({
                       </div>
                     </div>
 
-                    {/* Row 1: Kertas (A4/A3), Orientasi & Skala Baku (1:10.000, 1:25.000, 1:50.000) */}
+                    {/* Row 1: Kertas (Dropdown A4/F4/A3), Orientasi & Skala Baku (1:10.000, 1:25.000, 1:50.000) */}
                     <div className="flex flex-col sm:flex-row sm:items-center gap-1.5">
-                      <div className="grid grid-cols-2 sm:flex items-center gap-1.5">
-                        {/* Paper Size Switcher: A4 vs A3 */}
-                        <div className="grid grid-cols-2 bg-slate-900 p-0.5 rounded-xl border border-slate-700 text-[11px] font-bold">
-                          <button
-                            type="button"
-                            data-testid="print-box-size-a4"
-                            onClick={() => {
+                      <div className="flex flex-nowrap items-center gap-1.5 w-full sm:w-auto">
+                        {/* Compact Paper Size Dropdown: A4, F4 (FREE), A3 (PRO) */}
+                        <PaperSizeDropdown
+                          value={printPaperSize}
+                          isProActive={isProActive}
+                          triggerTestId="print-box-size-dropdown"
+                          optionTestIdPrefix="print-box-size"
+                          onSelect={(pSize) => {
+                            if (!isPrintPaperSizeAllowed(pSize, isProActiveSync())) {
                               onChangePrintPaperSize?.('A4');
-                              applyPrintBoxFitBounds(
-                                effectiveBoxCenterUtm,
-                                'A4',
-                                printOrientation,
-                                fixedScaleRatio
-                              );
-                            }}
-                            className={`px-2 py-1 rounded-lg transition-all cursor-pointer text-center ${
-                              printPaperSize === 'A4'
-                                ? 'bg-amber-500 text-slate-950 shadow-2xs'
-                                : 'text-slate-300 hover:text-white'
-                            }`}
-                          >
-                            Kertas A4
-                          </button>
-                          <button
-                            type="button"
-                            data-testid="print-box-size-a3"
-                            onClick={() => {
-                              onChangePrintPaperSize?.('A3');
-                              applyPrintBoxFitBounds(
-                                effectiveBoxCenterUtm,
-                                'A3',
-                                printOrientation,
-                                fixedScaleRatio
-                              );
-                            }}
-                            className={`px-2 py-1 rounded-lg transition-all cursor-pointer text-center ${
-                              printPaperSize === 'A3'
-                                ? 'bg-amber-500 text-slate-950 shadow-2xs'
-                                : 'text-slate-300 hover:text-white'
-                            }`}
-                          >
-                            Kertas A3
-                          </button>
-                        </div>
+                              setIsPrintPaperProModalOpen(true);
+                              return;
+                            }
+                            onChangePrintPaperSize?.(pSize);
+                            applyPrintBoxFitBounds(
+                              effectiveBoxCenterUtm,
+                              pSize,
+                              printOrientation,
+                              fixedScaleRatio
+                            );
+                          }}
+                        />
 
                         {/* Orientation Switcher: Landscape vs Portrait */}
-                        <div className="grid grid-cols-2 bg-slate-900 p-0.5 rounded-xl border border-slate-700 text-[11px] font-bold">
+                        <div className="flex-1 min-w-0 grid grid-cols-2 bg-slate-900 p-0.5 rounded-xl border border-slate-700 text-[11px] font-bold">
                           <button
                             type="button"
                             data-testid="print-box-orientation-landscape"
@@ -13462,6 +13453,17 @@ const TacticalMapCanvasComponent: React.FC<TacticalMapCanvasProps> = ({
       {/* Romer and Children Overlays */}
       {children}
       </div>
+
+      <ProUpgradeModal
+        isOpen={isPrintPaperProModalOpen}
+        onClose={() => setIsPrintPaperProModalOpen(false)}
+        onOpenLicenseModal={() => {
+          setIsPrintPaperProModalOpen(false);
+          openLicenseSettingsPanel();
+        }}
+        title="Ukuran Kertas PRO Diperlukan"
+        message="Mode FREE mengizinkan ukuran kertas A4 dan F4 / Folio (hingga 300 DPI). Ukuran kertas A3 dan ukuran lebih besar lainnya tersedia pada lisensi PRO."
+      />
     </div>
   );
 };

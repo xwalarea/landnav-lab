@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">LANDNAV LAB</string>
+    <string name="title_activity_main">LANDNAV LAB</string>
+    <string name="package_name">com.landnav.lab</string>
+    <string name="custom_url_scheme">com.landnav.lab</string>
+</resources>

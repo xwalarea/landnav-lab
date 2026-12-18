@@ -11664,7 +11664,7 @@ test('139. Cetak Peta (Map Print Studio) Android APK / Mobile UX: Sticky Back to
   const base64Str = await blobToBase64Data(sampleBlob);
   assert.equal(base64Str, Buffer.from(sampleBytes).toString('base64'));
 
-  // 3. Verify exportPrintBlobFile on Capacitor Android APK (Dual Save: Catalog + Documents/LANDNAV_LAB/${fileName})
+  // 3. Verify exportPrintBlobFile on Capacitor Android APK (App-Private Directory.Data/LANDNAV_LAB/${fileName}, no EACCES, no auto-share)
   const writtenFiles: Array<{
     path: string;
     data: string | Blob;
@@ -11680,7 +11680,7 @@ test('139. Cetak Peta (Map Print Studio) Android APK / Mobile UX: Sticky Back to
     filesystemOverride: {
       writeFile: async (opts) => {
         writtenFiles.push(opts);
-        return { uri: `file:///storage/emulated/0/Documents/${opts.path}` };
+        return { uri: `file:///data/user/0/app.landnav/files/${opts.path}` };
       },
     },
   });
@@ -11688,13 +11688,14 @@ test('139. Cetak Peta (Map Print Studio) Android APK / Mobile UX: Sticky Back to
   assert.equal(writtenFiles.length, 1);
   assert.equal(writtenFiles[0].path, 'LANDNAV_LAB/PETA_CLAKET_A4.pdf');
   assert.equal(writtenFiles[0].data, base64Str);
-  assert.equal(writtenFiles[0].directory, Directory.Documents);
+  assert.equal(writtenFiles[0].directory, Directory.Data);
   assert.equal(writtenFiles[0].recursive, true);
-  assert.equal(androidPdfRes.savedToNativeDocuments, true);
-  assert.equal(androidPdfRes.relativePath, 'Documents/LANDNAV_LAB/PETA_CLAKET_A4.pdf');
+  assert.equal(androidPdfRes.savedToAppPrivate, true);
+  assert.equal(androidPdfRes.storageDirectory, 'Data');
+  assert.equal(androidPdfRes.relativePath, 'Data/LANDNAV_LAB/PETA_CLAKET_A4.pdf');
   assert.equal(
     androidPdfRes.toastMessage,
-    'Tersimpan di Katalog & Penyimpanan HP: Documents/LANDNAV_LAB/PETA_CLAKET_A4.pdf'
+    'PETA_CLAKET_A4.pdf — Tersimpan otomatis di penyimpanan lokal'
   );
 
   // 4. Verify Android hardware Back button listener closes Print Studio instead of exiting app
@@ -11744,7 +11745,7 @@ test('139. Cetak Peta (Map Print Studio) Android APK / Mobile UX: Sticky Back to
   );
   const appCode = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf8');
   assert.equal(modalCode.includes('data-testid="print-modal-back-to-map-btn"'), true);
-  assert.equal(modalCode.includes('exportPrintBlobFile'), true);
+  assert.equal(modalCode.includes('saveExportFile'), true);
   assert.equal(appCode.includes('data-testid="print-studio-back-to-map-btn"'), true);
   assert.equal(appCode.includes('registerAndroidPrintStudioBackHandler'), true);
 });
@@ -12919,7 +12920,7 @@ test('Print Studio Physical Printing Sharpness Upgrades: Native jsPDF Vector Ove
   assert.ok(modalSrc.includes('extractHighQualityPdfBasemapCanvasDataUrl('));
   assert.ok(modalSrc.includes('data-testid="print-enhance-paper-toggle"'));
   assert.ok(modalSrc.includes('Pertajam untuk Cetak Kertas (Enhance for Paper Print)'));
-  assert.ok(modalSrc.includes('dpi: 300'));
+  assert.ok(modalSrc.includes('[75, 150, 200, 300].map('));
   assert.ok(modalSrc.includes('data-testid="print-dpi-300-note"'));
 });
 
@@ -14562,8 +14563,11 @@ test('Capacitor Android APK Export Fix: Centralized exportFileNative (Strict Fil
   const appCode = fs.readFileSync(path.join(rootDir, 'src/App.tsx'), 'utf8');
 
   assert.equal(featureModalCode.includes('exportFileNative('), true);
+  assert.equal(printModalCode.includes('data-testid="print-export-success-banner"'), true);
+  assert.equal(printModalCode.includes('PETA BERHASIL DISIMPAN'), true);
+  assert.equal(printModalCode.includes('data-testid="print-export-view-btn"'), true);
   assert.equal(printModalCode.includes('data-testid="print-export-share-btn"'), true);
-  assert.equal(printModalCode.includes('Bagikan / Buka'), true);
+  assert.equal(printModalCode.includes('data-testid="print-export-close-btn"'), true);
   assert.equal(kmlParserCode.includes('exportFileNative('), true);
   assert.equal(appCode.includes('data-testid="native-export-feedback-toast"'), true);
   assert.equal(appCode.includes('data-testid="native-export-toast-share-btn"'), true);
@@ -14793,7 +14797,7 @@ test('168. A3 & A4 GeoPDF /BBox Exact Proportionality: Canvas (mapX, mapY, mapW,
     path.join(process.cwd(), 'src/components/MapCropPrintModal.tsx'),
     'utf8'
   );
-  assert.equal(modalCode.includes("format: paperSize === 'A3' ? (isLand ? [420, 297] : [297, 420]) : 'a4'"), true);
+  assert.equal(modalCode.includes('const pdfPaperDim = getPaperDimensionsMm(paperSize, orientation);'), true);
   assert.equal(modalCode.includes('const exactCanvasMapRect = {'), true);
   assert.equal(modalCode.includes('canvasViewport: {'), true);
 });
@@ -17476,9 +17480,680 @@ test('200. Waypoint Photo Documentation: HD scaling, offline local/native persis
   assert.ok(appCode.includes('activeStagedWaypointId'));
 });
 
+test('180. Unified Print Export Storage & Single Clean Notification Banner (Directory.Data/Cache no EACCES, zero auto-share, unique filenames, PETA BERHASIL DISIMPAN with Lihat/Bagikan/X)', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { Directory } = await import('@capacitor/filesystem');
+  const {
+    exportPrintBlobFile,
+    formatUniqueMapExportFilename,
+    shareNativeExportedFile,
+    subscribeNativeExportFeedback,
+  } = await import('../services/fileExportService');
 
+  // 1. Unique sanitized timestamped filenames prevent collisions across repeated exports
+  const fname1 = formatUniqueMapExportFilename(
+    'PETA RBI: Merapi / Selatan',
+    'pdf',
+    new Date(2026, 11, 16, 10, 15, 30)
+  );
+  const fname2 = formatUniqueMapExportFilename(
+    'PETA RBI: Merapi / Selatan',
+    'pdf',
+    new Date(2026, 11, 16, 10, 15, 31)
+  );
+  assert.equal(fname1, 'PETA_RBI_Merapi_Selatan_2026-12-16_10-15-30.pdf');
+  assert.equal(fname2, 'PETA_RBI_Merapi_Selatan_2026-12-16_10-15-31.pdf');
+  assert.notEqual(fname1, fname2);
 
+  // 2. Capacitor Android print export saves directly to Directory.Data/LANDNAV_LAB/, NEVER Directory.Documents,
+  //    NEVER triggers auto-share, and NEVER emits duplicate global nativeExportFeedback events
+  const samplePdfBlob = new Blob([new Uint8Array([0x25, 0x50, 0x44, 0x46])], {
+    type: 'application/pdf',
+  });
+  const samplePngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], {
+    type: 'image/png',
+  });
 
+  const feedbackEvents: unknown[] = [];
+  const unsubscribe = subscribeNativeExportFeedback((ev) => {
+    feedbackEvents.push(ev);
+  });
+
+  const dataWriteDirs: unknown[] = [];
+  const pdfResult = await exportPrintBlobFile({
+    fileName: fname1,
+    blob: samplePdfBlob,
+    isNativeOverride: true,
+    filesystemOverride: {
+      writeFile: async (opts) => {
+        dataWriteDirs.push(opts.directory);
+        return { uri: `file:///data/user/0/app.landnav/files/${opts.path}` };
+      },
+    },
+  });
+
+  assert.deepEqual(dataWriteDirs, [Directory.Data]);
+  assert.equal(dataWriteDirs.includes(Directory.Documents), false);
+  assert.equal(pdfResult.storageDirectory, 'Data');
+  assert.equal(pdfResult.savedToAppPrivate, true);
+  assert.equal(pdfResult.savedToNativeDocuments, false);
+  assert.equal(feedbackEvents.length, 0, 'Print export must NOT emit duplicate global toast');
+
+  // 3. Silent fallback from Directory.Data -> Directory.Cache for PNG without exposing EACCES error
+  const fallbackDirs: unknown[] = [];
+  const pngName = formatUniqueMapExportFilename(
+    'RBI Indonesia BIG',
+    'png',
+    new Date(2026, 11, 16, 10, 20, 0)
+  );
+  const pngFallbackRes = await exportPrintBlobFile({
+    fileName: pngName,
+    blob: samplePngBlob,
+    isNativeOverride: true,
+    filesystemOverride: {
+      writeFile: async (opts) => {
+        fallbackDirs.push(opts.directory);
+        if (opts.directory === Directory.Data) {
+          throw new Error('Data write unavailable');
+        }
+        return { uri: `file:///data/user/0/app.landnav/cache/${opts.path}` };
+      },
+    },
+  });
+  assert.deepEqual(fallbackDirs, [Directory.Data, Directory.Cache]);
+  assert.equal(pngFallbackRes.storageDirectory, 'Cache');
+  assert.equal(pngFallbackRes.toastMessage.includes('EACCES'), false);
+  assert.equal(feedbackEvents.length, 0);
+
+  // 4. Explicit Bagikan button stages to Cache & calls Share.share only when user taps Bagikan
+  const shareCalls: Array<Record<string, unknown>> = [];
+  const stagedDirs: unknown[] = [];
+  const shared = await shareNativeExportedFile(pngName, pngFallbackRes.uri || '', {
+    blob: samplePngBlob,
+    isNativeOverride: true,
+    filesystemOverride: {
+      writeFile: async (opts) => {
+        stagedDirs.push(opts.directory);
+        return { uri: `file:///data/user/0/app.landnav/cache/${opts.path}` };
+      },
+    },
+    shareOverride: {
+      share: async (opts) => {
+        shareCalls.push(opts as unknown as Record<string, unknown>);
+        return {};
+      },
+    },
+  });
+  assert.equal(shared, true);
+  assert.equal(shareCalls.length, 1);
+  assert.equal(stagedDirs.length, 0, 'Primary URI worked directly without extra staging');
+
+  unsubscribe();
+
+  // 5. Static audit on MapCropPrintModal.tsx single clean banner & viewer
+  const modalCode = fs.readFileSync(
+    path.join(process.cwd(), 'src/components/MapCropPrintModal.tsx'),
+    'utf8'
+  );
+  assert.equal(modalCode.includes('data-testid="print-export-success-banner"'), true);
+  assert.equal(modalCode.includes('PETA BERHASIL DISIMPAN'), true);
+  assert.equal(modalCode.includes('Tersimpan otomatis di penyimpanan lokal'), true);
+  assert.equal(modalCode.includes('data-testid="print-export-view-btn"'), true);
+  assert.equal(modalCode.includes('>Lihat<'), true);
+  assert.equal(modalCode.includes('data-testid="print-export-share-btn"'), true);
+  assert.equal(modalCode.includes('>Bagikan<'), true);
+  assert.equal(modalCode.includes('data-testid="print-export-close-btn"'), true);
+  assert.equal(modalCode.includes('data-testid="print-export-viewer-modal"'), true);
+  assert.equal(modalCode.includes('onCatalogUpdated?.();'), true);
+  assert.equal(/onCatalogUpdated\?\.\(\s*[^)]/.test(modalCode), false);
+});
+
+test('Audit WMM-2025 Offline-First: embedded WMM.COF (90 baris, maxN=12), validasi parser ketat, vektor (D, I, H, F, X, Y, Z), tahun kabisat, dan peringatan luar rentang 2025–2030', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const {
+    WMM_2025_COF,
+    WMM_MAX_DEGREE,
+    WMM2025_MODEL,
+    parseWmmCof,
+    dateToDecimalYear,
+    computeWmm2025Field,
+    computeWmm2025Declination,
+    convertAzimuthWithGma,
+  } = await import('./wmmDeclination');
+
+  // 1. Embedded WMM-2025 dataset check (zero network fetch, zero dirty tags, degree 12 = 90 rows)
+  const wmmSourceNoComments = fs
+    .readFileSync(path.join(process.cwd(), 'src/utils/wmmDeclination.ts'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
+  assert.equal(/\bfetch\s*\(/.test(wmmSourceNoComments), false, 'WMM module must not call fetch()');
+  assert.equal(WMM_MAX_DEGREE, 12);
+  assert.equal(WMM2025_MODEL.epoch, 2025.0);
+  assert.equal(WMM2025_MODEL.modelName, 'WMM-2025');
+  assert.equal(WMM2025_MODEL.releaseDate, '11/13/2024');
+  assert.equal(WMM2025_MODEL.maxDegree, 12);
+  assert.equal(WMM2025_MODEL.rows.length, 90);
+
+  // Verify every (n, m) pair for n=1..12, m=0..n is finite, no -0, and m===0 => h===0 && dh===0
+  for (const row of WMM2025_MODEL.rows) {
+    assert.ok(Number.isFinite(row.gnm) && !Object.is(row.gnm, -0));
+    assert.ok(Number.isFinite(row.hnm) && !Object.is(row.hnm, -0));
+    assert.ok(Number.isFinite(row.dgnm) && !Object.is(row.dgnm, -0));
+    assert.ok(Number.isFinite(row.dhnm) && !Object.is(row.dhnm, -0));
+    if (row.m === 0) {
+      assert.equal(row.hnm, 0, `m=0 row n=${row.n} must have hnm=0`);
+      assert.equal(row.dhnm, 0, `m=0 row n=${row.n} must have dhnm=0`);
+    }
+  }
+  // Verify exact fix of former typo dg(3,2) = 0.4 (was mistakenly 2.3)
+  assert.equal(WMM2025_MODEL.dg[3][2], 0.4);
+
+  // 2. CRLF normalization, BOM stripping, blank & 9999 EOF handling
+  const crlfParsed = parseWmmCof('\uFEFF' + WMM_2025_COF.replace(/\n/g, '\r\n') + '\r\n\r\n9999999999\r\n');
+  assert.equal(crlfParsed.rows.length, 90);
+
+  // 3. Strict parser rejection checks
+  assert.throws(() => parseWmmCof('INVALID_EPOCH WMM-2025 11/13/2024\n 1 0 -29351.8 0.0 12.0 0.0'), /epoch/i);
+  assert.throws(
+    () => parseWmmCof('2025.0 WMM-2025 11/13/2024\n 1 0 -29351.8 1.5 12.0 0.0', 1),
+    /zonal/i
+  );
+  assert.throws(
+    () => parseWmmCof('2025.0 WMM-2025 11/13/2024\n 1 0 -29351.8 0.0 12.0 0.0\n 1 0 -29351.8 0.0 12.0 0.0', 1),
+    /Duplicate/i
+  );
+  assert.throws(
+    () => parseWmmCof('2025.0 WMM-2025 11/13/2024\n 1 0 NaN 0.0 12.0 0.0\n 1 1 -1410.8 4545.4 9.7 -21.5', 1),
+    /Invalid numeric/i
+  );
+
+  // 4. Leap year decimalYear check (366 days in 2024 vs 365 days in 2025)
+  const leapDec = dateToDecimalYear('2024-07-02'); // Day index 183 / 366 = 0.5
+  const nonLeapDec = dateToDecimalYear('2025-07-02'); // Day index 182 / 365
+  assert.ok(Math.abs(leapDec - 2024.5) < 1e-6, `Expected 2024.5 for 2024-07-02, got ${leapDec}`);
+  assert.ok(
+    Math.abs(nonLeapDec - (2025 + 182 / 365)) < 1e-6,
+    `Expected 2025 + 182/365 for 2025-07-02, got ${nonLeapDec}`
+  );
+
+  // 5. Full vector field computation & physical consistency for Sidoarjo (-7.4478, 112.7183, 0 km, 2026-12-17)
+  const sidoarjoDate = dateToDecimalYear('2026-12-17');
+  const sidoarjo = computeWmm2025Field(-7.4478, 112.7183, sidoarjoDate, 0);
+  assert.equal(sidoarjo.isOutOfValidityRange, false);
+  assert.equal(sidoarjo.validityWarning, null);
+  for (const v of [sidoarjo.D, sidoarjo.I, sidoarjo.H, sidoarjo.F, sidoarjo.X, sidoarjo.Y, sidoarjo.Z]) {
+    assert.ok(Number.isFinite(v));
+  }
+  assert.ok(Math.abs(sidoarjo.H - Math.hypot(sidoarjo.X, sidoarjo.Y)) < 1e-9);
+  assert.ok(Math.abs(sidoarjo.F - Math.hypot(sidoarjo.H, sidoarjo.Z)) < 1e-9);
+  assert.ok(Math.abs(sidoarjo.I - (Math.atan2(sidoarjo.Z, sidoarjo.H) * 180) / Math.PI) < 1e-9);
+  assert.ok(Math.abs(sidoarjo.D - (Math.atan2(sidoarjo.Y, sidoarjo.X) * 180) / Math.PI) < 1e-9);
+
+  // Backward-compatible wrapper matches computeWmm2025Field
+  const sidoarjoDeclOnly = computeWmm2025Declination(-7.4478, 112.7183, sidoarjoDate, 0);
+  assert.ok(Math.abs(sidoarjoDeclOnly.declinationDeg - sidoarjo.D) < 1e-5);
+
+  // 6. Out-of-validity-range (> 2030.0 or < 2025.0) warns without throwing
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map((a) => String(a)).join(' '));
+  };
+  try {
+    const outPast = computeWmm2025Field(-7.4478, 112.7183, 2024.5, 0);
+    const outFuture = computeWmm2025Field(-7.4478, 112.7183, 2031.2, 0);
+    assert.equal(outPast.isOutOfValidityRange, true);
+    assert.equal(outFuture.isOutOfValidityRange, true);
+    assert.ok(outPast.validityWarning && outFuture.validityWarning);
+    assert.equal(warnings.length, 2);
+  } finally {
+    console.warn = origWarn;
+  }
+
+  // 7. Compass azimuth convention consistency: Magnetic = True - Declination (East positive / West negative)
+  const sampleDecl = 0.65; // +0.65° E
+  const conv = convertAzimuthWithGma(100, sampleDecl);
+  assert.ok(Math.abs(conv.mapToCompassDeg - 99.35) < 1e-9);
+  assert.ok(Math.abs(conv.compassToMapDeg - 100.65) < 1e-9);
+
+  // 8. Print Studio / PDF Export uses dynamic WMM-2025 (calculateWmmGridConvergence) instead of static 0.7833 fallback
+  const { calculateWmmGridConvergence } = await import('./wmmDeclination');
+  const { formatAngleDms } = await import('./geo');
+  const sulawesiPrint = calculateWmmGridConvergence({
+    lat: -5.340194,
+    lon: 119.922111,
+    dateInput: '2026-12-17',
+    altitudeKm: 0,
+  });
+  assert.ok(sulawesiPrint.wmmField !== null);
+  assert.equal(
+    formatAngleDms(Math.abs(sulawesiPrint.gridConvergence.magneticDeclinationDeg), 0),
+    `0° 26' 02"`
+  );
+  assert.equal(sulawesiPrint.gridConvergence.utmZone, 50);
+  assert.equal(sulawesiPrint.gridConvergence.direction, 'W');
+  assert.equal(sulawesiPrint.gridConvergence.gmAngleDms, `0° 42' 22" Timur (E)`);
+
+  const printModalCode = fs.readFileSync(
+    path.join(process.cwd(), 'src/components/MapCropPrintModal.tsx'),
+    'utf8'
+  );
+  assert.equal(printModalCode.includes('calculateWmmGridConvergence({'), true);
+});
+
+test('182. Unified Physical-Millimeter Print Layout Engine covers ALL paper sizes (A4, F4, A3) x orientations x DPIs without clipping, keeps F4 FREE, and safely falls back legacy Letter -> A4', async () => {
+  const {
+    ALL_PRINT_PAPER_SIZES,
+    PRINT_PAPER_SPECS_MM,
+    getPaperDimensionsMm,
+    computePrintLayoutSpecMm,
+    normalizePrintPaperSize,
+  } = await import('./printLayoutSpec');
+  const { calculateHighDpiPrintDimensions, calculateA4PrintCoverage } = await import('./geo');
+  const { buildUnifiedFooterLegendData } = await import('./printFooterShared');
+  const { isPrintPaperSizeAllowed } = await import('../services/licenseService');
+
+  assert.deepEqual(ALL_PRINT_PAPER_SIZES, ['A4', 'F4', 'A3']);
+  assert.deepEqual(PRINT_PAPER_SPECS_MM.F4.shortMm, 215);
+  assert.deepEqual(PRINT_PAPER_SPECS_MM.F4.longMm, 330);
+  assert.equal(PRINT_PAPER_SPECS_MM.A4.isProOnly, false);
+  assert.equal(PRINT_PAPER_SPECS_MM.F4.isProOnly, false);
+  assert.equal(PRINT_PAPER_SPECS_MM.A3.isProOnly, true);
+
+  // Safe fallback for removed 'Letter' / invalid values -> 'A4'
+  assert.equal(normalizePrintPaperSize('letter'), 'A4');
+  assert.equal(normalizePrintPaperSize('Letter'), 'A4');
+  assert.equal(normalizePrintPaperSize('LETTER'), 'A4');
+  assert.equal(normalizePrintPaperSize('f4'), 'F4');
+  assert.equal(normalizePrintPaperSize('folio'), 'F4');
+  assert.equal(normalizePrintPaperSize('a3'), 'A3');
+
+  // FREE allows A4 and F4; ONLY A3 requires PRO (removed Letter returns false)
+  assert.equal(isPrintPaperSizeAllowed('A4', false), true);
+  assert.equal(isPrintPaperSizeAllowed('F4', false), true);
+  assert.equal(isPrintPaperSizeAllowed('A3', false), false);
+  assert.equal(isPrintPaperSizeAllowed('Letter', false), false);
+  for (const paper of ALL_PRINT_PAPER_SIZES) {
+    assert.equal(isPrintPaperSizeAllowed(paper, true), true);
+  }
+
+  for (const paper of ALL_PRINT_PAPER_SIZES) {
+    for (const orientation of ['landscape', 'portrait'] as const) {
+      const dims = getPaperDimensionsMm(paper, orientation);
+      const spec = computePrintLayoutSpecMm(paper, orientation);
+      assert.equal(spec.pageW_mm, dims.paperWidthMm);
+      assert.equal(spec.pageH_mm, dims.paperHeightMm);
+
+      // No overflow / clipping on any box inside page bounds
+      assert.ok(spec.headerRectMm.xMm >= spec.outerMarginMm - 1e-6);
+      assert.ok(spec.headerRectMm.xMm + spec.headerRectMm.wMm <= spec.pageW_mm - spec.outerMarginMm + 1e-6);
+      assert.ok(spec.mapRectMm.yMm > spec.headerRectMm.yMm + spec.headerRectMm.hMm);
+      assert.ok(spec.footerTopMm > spec.mapRectMm.yMm + spec.mapRectMm.hMm);
+      assert.ok(spec.box3RectMm.xMm + spec.box3RectMm.wMm <= spec.pageW_mm - spec.outerMarginMm + 1e-6);
+      assert.ok(spec.box1RectMm.yMm + spec.box1RectMm.hMm <= spec.pageH_mm - spec.outerMarginMm + 1e-6);
+      assert.ok(spec.northDiagramRectMm.wMm > 15 && spec.northInfoRectMm.wMm > 30);
+
+      // Changing DPI scales pixel counts linearly while preserving identical physical mm geometry
+      const d75 = calculateHighDpiPrintDimensions(orientation, 75, paper);
+      const d150 = calculateHighDpiPrintDimensions(orientation, 150, paper);
+      const d300 = calculateHighDpiPrintDimensions(orientation, 300, paper);
+      assert.equal(d150.paperWidthMm, dims.paperWidthMm);
+      assert.equal(d300.paperWidthMm, dims.paperWidthMm);
+      assert.ok(Math.abs(d300.widthPx / d150.widthPx - 2) < 0.02);
+      assert.ok(Math.abs(d150.widthPx / d75.widthPx - 2) < 0.02);
+      assert.equal(d300.mapFrameMm.mapW, d75.mapFrameMm.mapW);
+      assert.equal(d300.mapFrameMm.mapH, d75.mapFrameMm.mapH);
+
+      const cov = calculateA4PrintCoverage([673500, 9147500], 25000, orientation, false, paper);
+      assert.equal(cov.paperWidthMm, dims.paperWidthMm);
+      assert.equal(cov.paperHeightMm, dims.paperHeightMm);
+      assert.equal(cov.groundWidthMeters, Number((cov.mapWidthMm * (25000 / 1000)).toFixed(3)));
+    }
+  }
+
+  // Shared footer legend builds Greek symbols, WMM-2025 reference date, GEO_DD, and provider attribution
+  const legend = buildUnifiedFooterLegendData({
+    scaleRatio: 25000,
+    coordDisplayMode: 'GEO_DD',
+    datum: 'WGS84',
+    mapZone: 50,
+    isSouthHemi: true,
+    centerUtm: [823942, 9409052],
+    centerLatLon: { lat: -5.340194, lon: 119.922111 },
+    magneticDeclinationDeg: 0.4339,
+    convergenceAbsDeg: 0.2725,
+    convergenceDirection: 'W',
+    gmAngleDeg: 0.7064,
+    gmAngleAbsDeg: 0.7064,
+    useOpenTopoForPrint: true,
+    printMapSourceMode: 'opentopo_only',
+    effectiveOnlineProvider: 'rbi_big',
+    showRasterForPrint: false,
+    referenceDate: new Date('2026-12-17T00:00:00Z'),
+  });
+  assert.equal(legend.wmmModelAndDateLine, '• Model Magnetik: WMM-2025 (Ref: 2026-12-17)');
+  assert.ok(legend.declinationLabelWithSymbol.includes('(δ):'));
+  assert.ok(legend.convergenceLabelWithSymbol.includes('(γ):'));
+  assert.equal(legend.coordSysValue, 'Geografis (Desimal DD)');
+  assert.ok(legend.centerGeoLine.includes('-5.340194°'));
+  assert.equal(legend.attributionActive, true);
+});
+
+test('183. Native PDF Vector Renderer renders A4/F4/A3 exact pages, GEO_DD graticules, vector Greek glyphs, and WMM-2025 reference date without encoding corruption', async () => {
+  const { jsPDF } = await import('jspdf');
+  const { renderPrintSheetNativePdfVectors } = await import('./pdfVectorPrintRenderer');
+  const { calculateHighDpiPrintDimensions, calculateA4PrintCoverage, calculateGridConvergence } =
+    await import('./geo');
+
+  const gci = calculateGridConvergence(-5.340194, 119.922111, 50, 0.4339);
+
+  for (const paper of ['A4', 'F4', 'A3'] as const) {
+    const orientation = paper === 'F4' ? 'portrait' : 'landscape';
+    const printDims = calculateHighDpiPrintDimensions(orientation, 300, paper);
+    const cov = calculateA4PrintCoverage([823942, 9409052], 25000, orientation, false, paper);
+
+    const pdf = new jsPDF({
+      orientation,
+      unit: 'mm',
+      format: [printDims.paperWidthMm, printDims.paperHeightMm],
+      compress: false,
+    });
+
+    const res = renderPrintSheetNativePdfVectors(pdf, {
+      paperSize: paper,
+      orientation,
+      printDims,
+      scaleRatio: 25000,
+      mapTitle: `UJI ${paper}`,
+      mapSubtitle: 'LEMBAR VERIFIKASI',
+      sheetNumber: '5087-IV',
+      activeMapTitle: 'RBI Indonesia BIG',
+      coordDisplayMode: paper === 'F4' ? 'GEO_DD' : 'BOTH',
+      datum: 'WGS84',
+      datumName: 'WGS 1984',
+      mapZone: 50,
+      isSouthHemi: true,
+      coverage: cov,
+      centerLatLon: { lat: -5.340194, lon: 119.922111 },
+      renderedCanvasProjectionMode: 'EPSG:3857',
+      showUtmGrid: true,
+      showDmsGraticule: true,
+      showBarScale: true,
+      showNorthArrow: true,
+      gridConvergenceInfo: gci,
+      showPrintWaypoints: false,
+      waypoints: [],
+      useOpenTopoForPrint: true,
+      printMapSourceMode: 'opentopo_only',
+      effectiveOnlineProvider: 'rbi_big',
+      showRasterForPrint: false,
+    });
+
+    const pdfBytes = new Uint8Array(pdf.output('arraybuffer'));
+    const pdfText = Buffer.from(pdfBytes).toString('latin1');
+    assert.ok(
+      pdfText.includes('WMM-2025 \\(Ref:') || pdfText.includes('WMM-2025 (Ref:'),
+      `${paper} PDF must include WMM-2025 reference date`
+    );
+    assert.ok(
+      pdfText.includes('Deklinasi Magnetik \\(') || pdfText.includes('Deklinasi Magnetik ('),
+      `${paper} PDF must draw vector Greek delta`
+    );
+    assert.ok(
+      pdfText.includes('Grid Convergence \\(') || pdfText.includes('Grid Convergence ('),
+      `${paper} PDF must draw vector Greek gamma`
+    );
+    assert.ok(!pdfText.includes('Î´') && !pdfText.includes('Î³'), `${paper} PDF must NOT leak UTF-8 mojibake`);
+    assert.ok(res.mapRectMm.mapW > 100 && res.mapRectMm.mapH > 80);
+  }
+});
+
+test('184. Unified Direct-Save Export Storage (exportStorage.ts): Standardized Filenames, Chunked Base64, Android MediaStore -> Documents -> Data Fallback, ZERO Auto-Share, & OOM Hint', async () => {
+  const {
+    formatStandardizedExportFilename,
+    encodeUint8ArrayToBase64Chunked,
+    saveExportFile,
+    formatExportErrorWithMemoryHint,
+  } = await import('./exportStorage');
+  const { Directory } = await import('@capacitor/filesystem');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  // 1. Standardized unique filenames
+  const fixedDate = new Date(2026, 11, 17, 7, 30, 45);
+  assert.equal(
+    formatStandardizedExportFilename({
+      basemap: 'rbi_big',
+      paperSize: 'F4',
+      coordSystem: 'GEO_DD',
+      dpi: 300,
+      extension: 'pdf',
+      now: fixedDate,
+    }),
+    'LANDNAV_RBI_BIG_F4_GEO_DD_300dpi_2026-12-17_07-30-45.pdf'
+  );
+  assert.equal(
+    formatStandardizedExportFilename({
+      basemap: 'opentopomap',
+      paperSize: 'A4',
+      coordSystem: 'UTM',
+      dpi: 150,
+      extension: 'jpg',
+      now: fixedDate,
+    }),
+    'LANDNAV_OPENTOPO_A4_UTM_150dpi_2026-12-17_07-30-45.jpg'
+  );
+
+  // 2. Chunked Base64 handles binary payloads > 30720 bytes identically to Buffer.toString('base64')
+  const largeBytes = new Uint8Array(70000);
+  for (let i = 0; i < largeBytes.length; i++) largeBytes[i] = i % 251;
+  const chunkedB64 = encodeUint8ArrayToBase64Chunked(largeBytes);
+  assert.equal(chunkedB64, Buffer.from(largeBytes).toString('base64'));
+
+  // 3. Web/PWA save works cleanly without throwing or auto-sharing
+  const webRes = await saveExportFile({
+    data: new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52]),
+    filename: 'LANDNAV_RBI_BIG_A4_UTM_300dpi_2026-12-17_07-30-45.pdf',
+    mimeType: 'application/pdf',
+    isNativeOverride: false,
+  });
+  assert.equal(webRes.success, true);
+  assert.equal(webRes.storageLocation, 'web');
+  assert.equal(webRes.folderPath, 'Downloads (Browser)');
+
+  // 4. Native Android MediaStore path writes directly to Downloads/LANDNAV_LAB
+  const msRes = await saveExportFile({
+    data: new Uint8Array([1, 2, 3, 4]),
+    filename: 'LANDNAV_RBI_BIG_A3_UTM_300dpi_2026-12-17_07-30-45.jpg',
+    mimeType: 'image/jpeg',
+    isNativeOverride: true,
+    mediaStoreOverride: {
+      saveToDownloads: async (opts) => ({
+        uri: `content://media/external/downloads/${opts.filename}`,
+        relativePath: `Download/${opts.subfolder}/${opts.filename}`,
+      }),
+    },
+    filesystemOverride: {
+      writeFile: async () => {
+        throw new Error('Should not hit Filesystem when MediaStore succeeds');
+      },
+    },
+  });
+  assert.equal(msRes.storageLocation, 'mediastore_downloads');
+  assert.equal(msRes.folderPath, 'Downloads/LANDNAV_LAB');
+
+  // 5. Native Scoped Storage EACCES on Documents falls back silently to Directory.Data (no EACCES thrown, no Share)
+  const attemptedDirs: string[] = [];
+  const dataFallbackRes = await saveExportFile({
+    data: new Uint8Array([137, 80, 78, 71]),
+    filename: 'LANDNAV_OPENTOPO_LETTER_GEO_DMS_200dpi_2026-12-17_07-30-45.png',
+    mimeType: 'image/png',
+    isNativeOverride: true,
+    mediaStoreOverride: null,
+    filesystemOverride: {
+      writeFile: async (opts) => {
+        attemptedDirs.push(String(opts.directory));
+        if (opts.directory === Directory.Documents) {
+          throw new Error('EACCES: Permission denied');
+        }
+        return { uri: `file:///data/user/0/app.landnav/files/${opts.path}` };
+      },
+    },
+  });
+  assert.deepEqual(attemptedDirs, [Directory.Documents, Directory.Data]);
+  assert.equal(dataFallbackRes.storageLocation, 'app_data');
+  assert.equal(dataFallbackRes.fullDisplayPath.startsWith('Data/LANDNAV_LAB/'), true);
+
+  // 6. OOM / Memory error helper provides 150/200 DPI recommendation
+  const oomHint = formatExportErrorWithMemoryHint(new Error('Canvas allocation out of memory'), 'Gagal Ekspor JPG');
+  assert.ok(oomHint.includes('150 DPI atau 200 DPI'));
+
+  // 7. Static check: Georeferencer, Rectify, and MapCropPrintModal all use saveExportFile (no auto-Share exportFileNative)
+  const georefCode = fs.readFileSync(path.join(process.cwd(), 'src/components/RasterGeoreferencerModal.tsx'), 'utf8');
+  const rectifyCode = fs.readFileSync(path.join(process.cwd(), 'src/components/RectifyModal.tsx'), 'utf8');
+  assert.equal(georefCode.includes('exportFileNative'), false);
+  assert.equal(rectifyCode.includes('exportFileNative'), false);
+  assert.equal(georefCode.includes('saveExportFile('), true);
+  assert.equal(rectifyCode.includes('saveExportFile('), true);
+});
+
+test('185. Repeated 1..N Map Exports Reliability: Unique Filenames, MediaStore Trailing Slash & IS_PENDING Cleanup, Structured ExportSaveError, No Auto-Share, & Print Modal Guards', async () => {
+  const {
+    formatStandardizedExportFilename,
+    resetExportFilenameSequenceForTests,
+    saveExportFile,
+    ExportSaveError,
+    formatExportErrorWithMemoryHint,
+    formatFileSizeMb,
+  } = await import('./exportStorage');
+  const { Directory } = await import('@capacitor/filesystem');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  // 1. Live exports within the EXACT same millisecond produce 5 strictly unique filenames
+  resetExportFilenameSequenceForTests();
+  const names = new Set<string>();
+  const sameInstant = new Date(2026, 11, 18, 8, 0, 0, 123);
+  for (let i = 0; i < 5; i++) {
+    names.add(
+      formatStandardizedExportFilename({
+        basemap: 'rbi_big',
+        paperSize: 'A4',
+        coordSystem: 'UTM',
+        dpi: 300,
+        extension: 'pdf',
+        now: sameInstant,
+        includeUniqueSuffix: true,
+      })
+    );
+  }
+  assert.equal(names.size, 5, 'Every repeated export (1..5) must have a strictly unique filename');
+
+  // Omitting `now` also guarantees unique filenames automatically
+  const auto1 = formatStandardizedExportFilename({
+    basemap: 'opentopomap',
+    paperSize: 'F4',
+    coordSystem: 'UTM',
+    dpi: 150,
+    extension: 'png',
+  });
+  const auto2 = formatStandardizedExportFilename({
+    basemap: 'opentopomap',
+    paperSize: 'F4',
+    coordSystem: 'UTM',
+    dpi: 150,
+    extension: 'png',
+  });
+  assert.notEqual(auto1, auto2);
+
+  // 2. Android MediaStore receives trailing slash RELATIVE_PATH ("Download/LANDNAV_LAB/") & cleans IS_PENDING on failure
+  let receivedRelativePath = '';
+  let cleanupPendingCalled = false;
+  const msFailFallbackRes = await saveExportFile({
+    data: new Uint8Array([37, 80, 68, 70, 45, 49, 46, 52]),
+    filename: 'LANDNAV_RBI_BIG_A4_UTM_150dpi_test_pending.pdf',
+    mimeType: 'application/pdf',
+    isNativeOverride: true,
+    mediaStoreOverride: {
+      saveToDownloads: async (opts) => {
+        receivedRelativePath = opts.relativePath || '';
+        throw new Error('ENOSPC: Pending entry failed');
+      },
+      cleanupPending: async (opts) => {
+        cleanupPendingCalled = opts.relativePath === 'Download/LANDNAV_LAB/';
+      },
+    },
+    filesystemOverride: {
+      writeFile: async (opts) => {
+        // Binary write MUST omit encoding parameter
+        assert.equal(opts.encoding, undefined);
+        return { uri: `file:///storage/emulated/0/Documents/${opts.path}` };
+      },
+    },
+  });
+  assert.equal(receivedRelativePath, 'Download/LANDNAV_LAB/');
+  assert.equal(cleanupPendingCalled, true, 'IS_PENDING cleanup hook must run when MediaStore fails');
+  assert.equal(msFailFallbackRes.storageLocation, 'documents');
+
+  // 3. When ALL native tiers fail, throws structured ExportSaveError with stage, code, size in MB, and ZERO Share fallback
+  const bigPayload = new Uint8Array(1024 * 1024 + 51200); // ~1.05 MB
+  let caughtErr: unknown = null;
+  try {
+    await saveExportFile({
+      data: bigPayload,
+      filename: 'LANDNAV_RBI_BIG_A3_UTM_300dpi_fail_all.pdf',
+      mimeType: 'application/pdf',
+      isNativeOverride: true,
+      mediaStoreOverride: null,
+      filesystemOverride: {
+        writeFile: async (opts) => {
+          if (opts.directory === Directory.Documents) {
+            throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+          }
+          if (opts.directory === Directory.Data) {
+            throw Object.assign(new Error('No space left on device'), { code: 'ENOSPC' });
+          }
+          throw Object.assign(new Error('Cache write failed'), { code: 'ENOSPC' });
+        },
+      },
+    });
+  } catch (err) {
+    caughtErr = err;
+  }
+  assert.ok(caughtErr instanceof ExportSaveError, 'Must throw structured ExportSaveError');
+  const exportErr = caughtErr as InstanceType<typeof ExportSaveError>;
+  assert.equal(exportErr.stage, 'app_cache');
+  assert.equal(exportErr.code, 'ENOSPC');
+  assert.equal(exportErr.sizeMbLabel, formatFileSizeMb(bigPayload.byteLength));
+  assert.equal(exportErr.attempts.length, 3);
+  const formatted = formatExportErrorWithMemoryHint(exportErr, 'Gagal menyimpan GeoPDF');
+  assert.ok(formatted.includes('tahap: app_cache'));
+  assert.ok(formatted.includes('kode: ENOSPC'));
+  assert.ok(formatted.includes('MB'));
+
+  // 4. Static audit of MapCropPrintModal.tsx guarantees
+  const modalCode = fs.readFileSync(path.join(process.cwd(), 'src/components/MapCropPrintModal.tsx'), 'utf8');
+  assert.ok(modalCode.includes('landnav_print_autosave_catalog_v1'), 'autoSaveToCatalog must persist in localStorage');
+  assert.ok(modalCode.includes('exportInFlightRef'), 'Must guard exports with synchronous ref');
+  assert.ok(modalCode.includes('print-export-retry-btn'), 'Error banner must offer Coba Lagi button');
+  assert.ok(modalCode.includes('print-active-dpi-badge'), 'Active DPI badge must be synced');
+  assert.ok(modalCode.includes('{printDpi} DPI • {printDims.widthPx}×{printDims.heightPx} px'));
+  assert.ok(modalCode.includes('print-export-save-as-btn'), 'Must offer optional Save As via showSaveFilePicker');
+  assert.ok(modalCode.includes('includeUniqueSuffix: true'), 'Must pass includeUniqueSuffix for live exports');
+  // Primary saveExportFile MUST execute before saveMapToUnifiedCatalog inside both export handlers
+  const pdfIdx = modalCode.indexOf('const handleExportPdf');
+  const rasterIdx = modalCode.indexOf('const handleExportRasterImage');
+  assert.ok(pdfIdx > 0 && rasterIdx > pdfIdx);
+  const pdfBody = modalCode.slice(pdfIdx, rasterIdx);
+  assert.ok(pdfBody.indexOf('await saveExportFile(') < pdfBody.indexOf('await saveMapToUnifiedCatalog('));
+  const rasterBody = modalCode.slice(rasterIdx, modalCode.indexOf('const handleExportPng'));
+  assert.ok(rasterBody.indexOf('await saveExportFile(') < rasterBody.indexOf('await saveMapToUnifiedCatalog('));
+  // Checkbox label must NOT use truncate
+  const checkboxBlockStart = modalCode.indexOf('data-testid="print-auto-save-catalog-label"');
+  const checkboxBlock = modalCode.slice(checkboxBlockStart, checkboxBlockStart + 700);
+  assert.equal(checkboxBlock.includes('truncate'), false, 'autoSave checkbox label must not truncate on narrow screens');
+});
 
 
 

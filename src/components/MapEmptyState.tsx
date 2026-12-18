@@ -414,17 +414,19 @@ export const MapEmptyState: React.FC<MapEmptyStateProps> = ({
                       : 'w-11 h-11 rounded-full shadow-md ring-1 ring-white/15 hover:scale-105 transition-transform flex items-center justify-center overflow-hidden'
                   }
                 >
-                  <img
-                    src={social.imageSrc}
-                    alt={social.alt}
-                    title={social.title}
-                    referrerPolicy="no-referrer"
-                    className={
-                      isSaweria
-                        ? 'w-full h-full object-contain'
-                        : 'w-full h-full rounded-full object-cover'
-                    }
-                  />
+                  {social.imageSrc?.trim() ? (
+                    <img
+                      src={social.imageSrc.trim()}
+                      alt={social.alt}
+                      title={social.title}
+                      referrerPolicy="no-referrer"
+                      className={
+                        isSaweria
+                          ? 'w-full h-full object-contain'
+                          : 'w-full h-full rounded-full object-cover'
+                      }
+                    />
+                  ) : null}
                 </a>
               );
             })}

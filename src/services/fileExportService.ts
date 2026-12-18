@@ -117,6 +117,26 @@ export function sanitizeAndroidFilename(
 }
 
 /**
+ * Generates a unique, Android-safe export filename with timestamp (`YYYY-MM-DD_HH-mm-ss`)
+ * so consecutive exports with the same map title never collide or overwrite.
+ */
+export function formatUniqueMapExportFilename(
+  rawTitle: string,
+  extension: 'pdf' | 'png',
+  now: Date = new Date()
+): string {
+  const yyyy = now.getFullYear();
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const dd = String(now.getDate()).padStart(2, '0');
+  const hh = String(now.getHours()).padStart(2, '0');
+  const min = String(now.getMinutes()).padStart(2, '0');
+  const ss = String(now.getSeconds()).padStart(2, '0');
+  const timestamp = `${yyyy}-${mm}-${dd}_${hh}-${min}-${ss}`;
+  const cleanTitle = (rawTitle || 'PETA_LANDNAV').trim() || 'PETA_LANDNAV';
+  return sanitizeAndroidFilename(`${cleanTitle}_${timestamp}.${extension}`, extension);
+}
+
+/**
  * Sanitizes an optional subfolder path inside Android `Directory.Documents`.
  * Defaults to `LANDNAV_LAB`.
  */
@@ -274,35 +294,75 @@ export interface NativeFileExportResult {
 /**
  * Triggers the native Android/iOS Share sheet for an already-saved file URI.
  * Strictly guarded by `Capacitor.isNativePlatform()`.
+ * If sharing an app-private `Directory.Data` URI fails on an Android device and `blob`
+ * is provided, stages a copy inside `Directory.Cache` and retries `Share.share`.
  */
 export async function shareNativeExportedFile(
   filename: string,
   uri: string,
   options?: {
     dialogTitle?: string;
+    blob?: Blob;
     isNativeOverride?: boolean;
     shareOverride?: Pick<typeof Share, 'share'>;
+    filesystemOverride?: Pick<typeof Filesystem, 'writeFile'>;
   }
 ): Promise<boolean> {
   if (!isRunningOnNativePlatform(options?.isNativeOverride)) {
     return false;
   }
   const cleanUri = (uri || '').trim();
-  if (!cleanUri) return false;
+  if (!cleanUri && !options?.blob) return false;
 
   const isGpx = filename.toLowerCase().endsWith('.gpx');
   const shareApi = options?.shareOverride ?? Share;
   const dialogTitle =
     options?.dialogTitle ||
-    (isGpx ? 'Simpan atau Bagikan GPX' : 'Simpan atau Bagikan File');
+    (isGpx ? 'Simpan atau Bagikan GPX' : 'Bagikan Peta LANDNAV LAB');
 
-  await shareApi.share({
-    title: filename,
-    url: cleanUri,
-    files: [cleanUri],
-    dialogTitle,
-  });
-  return true;
+  if (cleanUri) {
+    try {
+      await shareApi.share({
+        title: filename,
+        url: cleanUri,
+        files: [cleanUri],
+        dialogTitle,
+      });
+      return true;
+    } catch (err) {
+      if (!options?.blob) {
+        throw err;
+      }
+    }
+  }
+
+  if (options?.blob) {
+    const safeName = sanitizeAndroidFilename(filename);
+    const payloadData = stripBase64DataUrlPrefix(await blobToBase64Data(options.blob));
+    const writeFile = (opts: Parameters<typeof Filesystem.writeFile>[0]) =>
+      options?.filesystemOverride
+        ? options.filesystemOverride.writeFile(opts)
+        : Filesystem.writeFile(opts);
+    const cacheResult = await writeFile({
+      path: `${DEFAULT_NATIVE_SUBFOLDER}/${safeName}`,
+      data: payloadData,
+      directory: Directory.Cache,
+      recursive: true,
+    });
+    const cacheUri = typeof cacheResult?.uri === 'string' ? cacheResult.uri.trim() : '';
+    if (!cacheUri) {
+      throw new Error('Gagal menyiapkan file untuk dibagikan.');
+    }
+    await shareApi.share({
+      title: safeName,
+      url: cacheUri,
+      files: [cacheUri],
+      dialogTitle,
+    });
+    return true;
+  }
+
+  return false;
 }
 
 /**
@@ -612,6 +672,8 @@ export async function exitAndroidApp(options?: {
 
 export interface PrintBlobExportResult {
   savedToNativeDocuments: boolean;
+  savedToAppPrivate?: boolean;
+  storageDirectory?: 'Data' | 'Cache' | 'Web';
   usedCacheFallback?: boolean;
   relativePath: string;
   displayPath?: string;
@@ -729,12 +791,13 @@ export async function shareOrSaveWebBlobFile(params: {
 }
 
 /**
- * Dual-Save Print Studio Exporter for GeoPDF & PNG:
- * - On Web/PWA (`!Capacitor.isNativePlatform()`): triggers browser `<a download>` blob download with deferred cleanup
- *   and returns `blobUrl`, `userActivationActive`, and `isEmbeddedFrame` so mobile browsers can also show manual Save/Share actions.
- * - On Capacitor Android APK (`Capacitor.isNativePlatform()`): routes through centralized `exportFileNative()`
- *   to sanitize the filename, write pure Base64 (without `encoding`) to `Directory.Documents` (`LANDNAV_LAB/<filename>`),
- *   verify `result.uri`, fallback to `Directory.Cache` + `Share.share` if Documents fails, and show persistent feedback toast.
+ * Unified Local-Storage Exporter for Print Studio (GeoPDF & PNG):
+ * - On Capacitor Android APK (`Capacitor.isNativePlatform()`): saves pure Base64 directly to
+ *   app-private storage (`Directory.Data` subfolder `LANDNAV_LAB/`, with silent `Directory.Cache`
+ *   fallback if needed) so Android Scoped Storage `EACCES` never triggers.
+ *   Never opens `Share.share` automatically and never emits duplicate global toast events.
+ * - On Web/PWA (`!Capacitor.isNativePlatform()`): triggers browser `<a download>` blob download
+ *   with deferred cleanup and keeps `blobUrl` alive for explicit user "Lihat" / "Bagikan" actions.
  */
 export async function exportPrintBlobFile(params: {
   fileName: string;
@@ -744,50 +807,71 @@ export async function exportPrintBlobFile(params: {
   keepBlobUrlAlive?: boolean;
   isNativeOverride?: boolean;
   filesystemOverride?: Pick<typeof Filesystem, 'writeFile'>;
-  shareOverride?: Pick<typeof Share, 'share'>;
 }): Promise<PrintBlobExportResult> {
   const {
     fileName,
     blob,
-    savedToCatalog = true,
     subfolder,
     keepBlobUrlAlive = false,
     isNativeOverride,
     filesystemOverride,
-    shareOverride,
   } = params;
   const isNative = isRunningOnNativePlatform(isNativeOverride);
   const mimeType =
     blob.type ||
     (fileName.toLowerCase().endsWith('.png') ? 'image/png' : 'application/pdf');
+  const sanitizedFilename = sanitizeAndroidFilename(fileName);
 
   if (!blob || blob.size <= 0) {
-    throw new Error(`File ${fileName} kosong (0 byte) dan tidak dapat disimpan.`);
+    throw new Error(`File ${sanitizedFilename} kosong dan tidak dapat disimpan.`);
   }
 
   if (isNative) {
-    const nativeRes = await exportFileNative(blob, fileName, mimeType, {
-      subfolder,
-      isNativeOverride: true,
-      filesystemOverride,
-      shareOverride,
-    });
+    const cleanSubfolder = sanitizeAndroidSubfolder(subfolder);
+    const relativeSubpath = `${cleanSubfolder}/${sanitizedFilename}`;
+    const payloadData = stripBase64DataUrlPrefix(await blobToBase64Data(blob));
+    const writeFile = (opts: Parameters<typeof Filesystem.writeFile>[0]) =>
+      filesystemOverride ? filesystemOverride.writeFile(opts) : Filesystem.writeFile(opts);
 
-    const toastMessage = nativeRes.savedToDocuments
-      ? savedToCatalog
-        ? `Tersimpan di Katalog & Penyimpanan HP: ${nativeRes.relativePath}`
-        : `Tersimpan di Penyimpanan HP: ${nativeRes.relativePath}`
-      : nativeRes.message;
+    let savedUri = '';
+    let usedDirectory: 'Data' | 'Cache' = 'Data';
+
+    try {
+      const dataResult = await writeFile({
+        path: relativeSubpath,
+        data: payloadData,
+        directory: Directory.Data,
+        recursive: true,
+      });
+      savedUri = typeof dataResult?.uri === 'string' ? dataResult.uri.trim() : '';
+      if (!savedUri) {
+        throw new Error('Empty URI from Directory.Data');
+      }
+    } catch {
+      usedDirectory = 'Cache';
+      const cacheResult = await writeFile({
+        path: relativeSubpath,
+        data: payloadData,
+        directory: Directory.Cache,
+        recursive: true,
+      });
+      savedUri = typeof cacheResult?.uri === 'string' ? cacheResult.uri.trim() : '';
+      if (!savedUri) {
+        throw new Error('Gagal menyimpan file peta ke penyimpanan lokal aplikasi.');
+      }
+    }
 
     return {
-      savedToNativeDocuments: nativeRes.savedToDocuments,
-      usedCacheFallback: nativeRes.usedCacheFallback,
-      relativePath: nativeRes.relativePath,
-      displayPath: nativeRes.displayPath,
-      sanitizedFilename: nativeRes.sanitizedFilename,
-      uri: nativeRes.uri,
-      toastMessage,
-      humanReadableToast: nativeRes.message,
+      savedToNativeDocuments: false,
+      savedToAppPrivate: true,
+      storageDirectory: usedDirectory,
+      usedCacheFallback: usedDirectory === 'Cache',
+      relativePath: `${usedDirectory}/${relativeSubpath}`,
+      displayPath: `Penyimpanan Lokal / ${cleanSubfolder} / ${sanitizedFilename}`,
+      sanitizedFilename,
+      uri: savedUri,
+      toastMessage: `${sanitizedFilename} — Tersimpan otomatis di penyimpanan lokal`,
+      humanReadableToast: `${sanitizedFilename} — Tersimpan otomatis di penyimpanan lokal`,
       mimeType,
     };
   }
@@ -814,7 +898,7 @@ export async function exportPrintBlobFile(params: {
       const typedBlob = blob.type === mimeType ? blob : new Blob([blob], { type: mimeType });
       blobUrl = URL.createObjectURL(typedBlob);
       const link = document.createElement('a');
-      link.download = fileName;
+      link.download = sanitizedFilename;
       link.href = blobUrl;
       link.rel = 'noopener noreferrer';
       link.style.display = 'none';
@@ -836,13 +920,14 @@ export async function exportPrintBlobFile(params: {
     }
   }
 
-  const toastMessage = savedToCatalog
-    ? `Tersimpan di Katalog & Diunduh: ${fileName}`
-    : `Berhasil mengunduh: ${fileName}`;
   return {
     savedToNativeDocuments: false,
-    relativePath: fileName,
-    toastMessage,
+    savedToAppPrivate: false,
+    storageDirectory: 'Web',
+    relativePath: sanitizedFilename,
+    sanitizedFilename,
+    toastMessage: `${sanitizedFilename} — Tersimpan otomatis di penyimpanan lokal`,
+    humanReadableToast: `${sanitizedFilename} — Tersimpan otomatis di penyimpanan lokal`,
     blobUrl,
     mimeType,
     userActivationActive,

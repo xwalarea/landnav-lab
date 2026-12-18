@@ -80,6 +80,27 @@ const CAPACITOR_CATALOG_FOLDER = 'landnav_catalog';
 // In-memory mirrors for deterministic synchronous/test environments and immediate UI reactivity
 const memoryCatalogIndex = new Map<string, UnifiedCatalogEntry>();
 const memoryCatalogBlobs = new Map<string, Uint8Array>();
+const MAX_MEMORY_CATALOG_BLOB_BYTES = 16 * 1024 * 1024; // 16 MB soft cap to avoid smartphone OOM on repeated exports
+
+function cacheCatalogBlobInMemory(id: string, bytes: Uint8Array): void {
+  if (bytes.byteLength > MAX_MEMORY_CATALOG_BLOB_BYTES) {
+    memoryCatalogBlobs.delete(id);
+    return;
+  }
+  let total = 0;
+  for (const val of memoryCatalogBlobs.values()) {
+    total += val.byteLength;
+  }
+  if (total + bytes.byteLength > MAX_MEMORY_CATALOG_BLOB_BYTES) {
+    for (const key of Array.from(memoryCatalogBlobs.keys())) {
+      const removed = memoryCatalogBlobs.get(key);
+      memoryCatalogBlobs.delete(key);
+      if (removed) total -= removed.byteLength;
+      if (total + bytes.byteLength <= MAX_MEMORY_CATALOG_BLOB_BYTES) break;
+    }
+  }
+  memoryCatalogBlobs.set(id, bytes);
+}
 
 let platformOverride: boolean | null = null;
 let filesystemOverride: CapacitorFilesystemAdapter | null = null;
@@ -474,7 +495,7 @@ export async function saveMapToUnifiedCatalog(
   } else {
     storagePath = `idb://${STORE_CATALOG_BLOBS}/${id}`;
     if (normalizedBytes) {
-      memoryCatalogBlobs.set(id, normalizedBytes);
+      cacheCatalogBlobInMemory(id, normalizedBytes);
       const db = await openUnifiedCatalogDb();
       if (db) {
         await new Promise<void>((resolve) => {
@@ -630,13 +651,13 @@ export async function loadUnifiedCatalogBinary(
       });
       if (typeof res.data === 'string') {
         const bytes = base64ToUint8Array(res.data);
-        memoryCatalogBlobs.set(entry.id, bytes);
+        cacheCatalogBlobInMemory(entry.id, bytes);
         return bytes;
       }
       if (typeof Blob !== 'undefined' && res.data instanceof Blob) {
         const buf = await res.data.arrayBuffer();
         const bytes = new Uint8Array(buf);
-        memoryCatalogBlobs.set(entry.id, bytes);
+        cacheCatalogBlobInMemory(entry.id, bytes);
         return bytes;
       }
     } catch {
@@ -665,7 +686,7 @@ export async function loadUnifiedCatalogBinary(
     });
     const bytes = await normalizeToUint8Array(raw as Blob | Uint8Array | ArrayBuffer);
     if (bytes) {
-      memoryCatalogBlobs.set(entry.id, bytes);
+      cacheCatalogBlobInMemory(entry.id, bytes);
       return bytes;
     }
   }

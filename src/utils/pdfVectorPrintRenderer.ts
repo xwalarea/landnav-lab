@@ -13,7 +13,6 @@ import {
   calculateGridConvergence,
   computeGeoGraticuleLineSegmentsInNeatline,
   computeUtmGridLineSegmentsInNeatline,
-  formatAngleDms,
   formatDMS,
   getOpenTopoPrintAttribution,
   getPrintCornerCoordinates,
@@ -25,6 +24,11 @@ import {
   resolvePrintCanvasGeodeticBounds,
   UnifiedPrintGeometry,
 } from './geo';
+import {
+  computePrintLayoutSpecMm,
+  getPaperDimensionsMm,
+} from './printLayoutSpec';
+import { buildUnifiedFooterLegendData } from './printFooterShared';
 import {
   calculateSegmentSlopeAngleDegrees,
   classifySlopeSeverity,
@@ -39,7 +43,7 @@ import {
 } from './tracklogEngine';
 
 type GridConvergenceResult = ReturnType<typeof calculateGridConvergence>;
-type PrintCoordDisplayMode = Parameters<typeof getPrintCornerCoordinates>[4];
+type PrintCoordDisplayMode = NonNullable<Parameters<typeof getPrintCornerCoordinates>[4]>;
 
 export interface NativePdfVectorPrintParams {
   paperSize: PrintPaperSize;
@@ -165,15 +169,26 @@ export function renderPrintSheetNativePdfBackground(
   pdf: jsPDF,
   params: Pick<NativePdfVectorPrintParams, 'paperSize' | 'orientation'>
 ): { pdfW: number; pdfH: number } {
-  const isLand = params.orientation === 'landscape';
-  const baseLongMm = params.paperSize === 'A3' ? 420 : 297;
-  const baseShortMm = params.paperSize === 'A3' ? 297 : 210;
-  const fallbackW = isLand ? baseLongMm : baseShortMm;
-  const fallbackH = isLand ? baseShortMm : baseLongMm;
+  const { paperWidthMm: fallbackW, paperHeightMm: fallbackH } = getPaperDimensionsMm(
+    params.paperSize,
+    params.orientation
+  );
   const actualW = pdf?.internal?.pageSize?.getWidth?.();
   const actualH = pdf?.internal?.pageSize?.getHeight?.();
-  const pdfW = typeof actualW === 'number' && Number.isFinite(actualW) && actualW > 0 ? actualW : fallbackW;
-  const pdfH = typeof actualH === 'number' && Number.isFinite(actualH) && actualH > 0 ? actualH : fallbackH;
+  const pdfW =
+    typeof actualW === 'number' &&
+    Number.isFinite(actualW) &&
+    actualW > 0 &&
+    Math.abs(actualW - fallbackW) >= 0.05
+      ? actualW
+      : fallbackW;
+  const pdfH =
+    typeof actualH === 'number' &&
+    Number.isFinite(actualH) &&
+    actualH > 0 &&
+    Math.abs(actualH - fallbackH) >= 0.05
+      ? actualH
+      : fallbackH;
 
   pdf.setFillColor(248, 250, 252); // #f8fafc
   pdf.rect(0, 0, pdfW, pdfH, 'F');
@@ -451,10 +466,10 @@ export function renderPrintSheetNativePdfVectors(
   } = params;
 
   const isLand = orientation === 'landscape';
-  const baseLongMm = paperSize === 'A3' ? 420 : 297;
-  const baseShortMm = paperSize === 'A3' ? 297 : 210;
-  const fallbackW = isLand ? baseLongMm : baseShortMm;
-  const fallbackH = isLand ? baseShortMm : baseLongMm;
+  const { paperWidthMm: fallbackW, paperHeightMm: fallbackH } = getPaperDimensionsMm(
+    paperSize,
+    orientation
+  );
   const actualW = pdf?.internal?.pageSize?.getWidth?.();
   const actualH = pdf?.internal?.pageSize?.getHeight?.();
   const pdfW =
@@ -463,6 +478,11 @@ export function renderPrintSheetNativePdfVectors(
   const pdfH =
     unifiedGeometry?.pageH_mm ??
     (typeof actualH === 'number' && Number.isFinite(actualH) && actualH > 0 ? actualH : fallbackH);
+
+  const layoutSpec = computePrintLayoutSpecMm(paperSize, orientation, {
+    pageW_mm: pdfW,
+    pageH_mm: pdfH,
+  });
 
   const canvasW = printDims.baseWidthPx;
   const canvasH = printDims.baseHeightPx;
@@ -491,6 +511,104 @@ export function renderPrintSheetNativePdfVectors(
     if (!txt) return;
     pdf.text(txt, mx(xPx), my(yPx), options);
     vectorTextCount++;
+  };
+
+  /**
+   * Draws a crisp scalable vector Greek lowercase `δ` (delta) or `γ` (gamma) glyph at
+   * `(xMm, baselineYMm)` matching `fontSizePt`, avoiding WinAnsi `'d'` / `'g'` fallback.
+   * Returns the horizontal advance width in mm.
+   */
+  const drawVectorGreekSymbol = (
+    symbol: 'delta' | 'gamma',
+    xMm: number,
+    baselineYMm: number,
+    fontSizePt: number,
+    rgb: [number, number, number]
+  ): number => {
+    const emMm = fontSizePt * 0.352778;
+    const glyphW = emMm * 0.54;
+    const capH = emMm * 0.7;
+    const xH = emMm * 0.48;
+    const strokeW = Math.max(0.14, emMm * 0.095);
+
+    pdf.setDrawColor(rgb[0], rgb[1], rgb[2]);
+    pdf.setLineWidth(strokeW);
+    pdf.setLineCap?.('round');
+    pdf.setLineJoin?.('round');
+
+    if (symbol === 'delta') {
+      const cx = xMm + glyphW * 0.48;
+      const cy = baselineYMm - xH * 0.46;
+      const r = xH * 0.44;
+      // Lower closed oval loop of δ (12 segments)
+      const pts: Array<[number, number]> = [];
+      const steps = 12;
+      for (let i = 0; i <= steps; i++) {
+        const a = (i / steps) * Math.PI * 2;
+        pts.push([cx + Math.cos(a) * r, cy + Math.sin(a) * r]);
+      }
+      for (let i = 0; i < pts.length - 1; i++) {
+        pdf.line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]);
+        vectorLineCount++;
+      }
+      // Ascending S-hook from upper-left of loop up to capH and curving right
+      const topY = baselineYMm - capH;
+      const hookPts: Array<[number, number]> = [
+        [cx - r * 0.25, cy - r * 0.85],
+        [cx - r * 0.75, baselineYMm - capH * 0.78],
+        [cx - r * 0.2, topY],
+        [cx + r * 0.85, topY + capH * 0.08],
+      ];
+      for (let i = 0; i < hookPts.length - 1; i++) {
+        pdf.line(hookPts[i][0], hookPts[i][1], hookPts[i + 1][0], hookPts[i + 1][1]);
+        vectorLineCount++;
+      }
+    } else {
+      // Lowercase Greek γ: descending V-arms from x-height + small bottom descender loop
+      const topY = baselineYMm - xH;
+      const midX = xMm + glyphW * 0.48;
+      const botY = baselineYMm + emMm * 0.2;
+      const leftTopX = xMm + glyphW * 0.1;
+      const rightTopX = xMm + glyphW * 0.9;
+      pdf.line(leftTopX, topY + xH * 0.12, midX, baselineYMm - xH * 0.08);
+      pdf.line(rightTopX, topY, midX, baselineYMm - xH * 0.08);
+      pdf.line(midX, baselineYMm - xH * 0.08, midX - glyphW * 0.07, botY);
+      pdf.line(midX - glyphW * 0.07, botY, midX + glyphW * 0.09, botY);
+      pdf.line(midX + glyphW * 0.09, botY, midX + glyphW * 0.02, baselineYMm - xH * 0.08);
+      vectorLineCount += 5;
+    }
+
+    return glyphW + emMm * 0.08;
+  };
+
+  /**
+   * Renders a text string containing `δ` or `γ` inline at `(xPx, yPx)` without degrading
+   * Greek characters into `'d'` or `'g'`.
+   */
+  const drawVecMixedGreekText = (
+    txt: string,
+    xPx: number,
+    yPx: number,
+    fontSizePt: number,
+    rgb: [number, number, number]
+  ) => {
+    if (!txt) return;
+    const parts = txt.split(/(δ|γ)/g).filter((p) => p.length > 0);
+    let cursorX_mm = mx(xPx);
+    const baseY_mm = my(yPx);
+    pdf.setTextColor(rgb[0], rgb[1], rgb[2]);
+
+    for (const part of parts) {
+      if (part === 'δ') {
+        cursorX_mm += drawVectorGreekSymbol('delta', cursorX_mm, baseY_mm, fontSizePt, rgb);
+      } else if (part === 'γ') {
+        cursorX_mm += drawVectorGreekSymbol('gamma', cursorX_mm, baseY_mm, fontSizePt, rgb);
+      } else {
+        pdf.text(part, cursorX_mm, baseY_mm);
+        vectorTextCount++;
+        cursorX_mm += pdf.getTextWidth(part);
+      }
+    }
   };
 
   /**
@@ -525,20 +643,20 @@ export function renderPrintSheetNativePdfVectors(
     vectorTextCount++;
   };
 
-  const outerMarginPx = 38;
-  const collarSizePx = 36;
-  const headerHeight = 62;
-  const footerHeight = isLand ? 168 : 178;
+  const outerMarginPx = layoutSpec.outerMarginMm * layoutSpec.logicalPxPerMmX;
+  const collarSizePx = layoutSpec.collarMm * layoutSpec.logicalPxPerMmX;
+  const headerHeight = layoutSpec.headerHeightMm * layoutSpec.logicalPxPerMmY;
+  const footerHeight = layoutSpec.footerHeightMm * layoutSpec.logicalPxPerMmY;
 
-  const mapLeft = outerMarginPx + collarSizePx; // 74
-  const mapTop = outerMarginPx + headerHeight + 6 + collarSizePx; // 142
-  const mapWidth = canvasW - 2 * (outerMarginPx + collarSizePx);
-  const mapHeight = canvasH - mapTop - outerMarginPx - footerHeight - collarSizePx;
+  const mapLeft = printDims.mapFrameLogical.left;
+  const mapTop = printDims.mapFrameLogical.top;
+  const mapWidth = printDims.mapFrameLogical.width;
+  const mapHeight = printDims.mapFrameLogical.height;
 
-  const mapX = unifiedGeometry?.neatX_mm ?? mx(mapLeft);
-  const mapY = unifiedGeometry?.neatY_mm ?? my(mapTop);
-  const mapW = unifiedGeometry?.neatW_mm ?? mw(mapWidth);
-  const mapH = unifiedGeometry?.neatH_mm ?? mh(mapHeight);
+  const mapX = unifiedGeometry?.neatX_mm ?? printDims.mapFrameMm.mapX;
+  const mapY = unifiedGeometry?.neatY_mm ?? printDims.mapFrameMm.mapY;
+  const mapW = unifiedGeometry?.neatW_mm ?? printDims.mapFrameMm.mapW;
+  const mapH = unifiedGeometry?.neatH_mm ?? printDims.mapFrameMm.mapH;
 
   // Single Source of Truth for the neatline geodetic & projected bounds matching basemap tiles & /GPTS
   const canvasGeoBounds =
@@ -1006,10 +1124,13 @@ export function renderPrintSheetNativePdfVectors(
     pdf.setFont('helvetica', 'bold');
     pdf.setFontSize(pxToPt(8.8));
     const measuredW_px = pdf.getTextWidth(wmText) * (canvasW / pdfW);
+    const cornerReserve = coordDisplayMode === 'NONE' ? 5 : 112;
+    const leftCornerReserve = coordDisplayMode === 'NONE' ? 10 : 112;
+    const maxBadgeW = Math.max(80, mapWidth - cornerReserve - leftCornerReserve);
     const padX = 7;
     const badgeH = 16;
-    const badgeW = Math.min(mapWidth - 20, measuredW_px + padX * 2);
-    const badgeX = mapLeft + mapWidth - badgeW - 5;
+    const badgeW = Math.min(maxBadgeW, measuredW_px + padX * 2);
+    const badgeX = mapLeft + mapWidth - badgeW - cornerReserve;
     const badgeY = mapTop + mapHeight - badgeH - 4;
 
     pdf.setFillColor(255, 255, 255);
@@ -1066,7 +1187,7 @@ export function renderPrintSheetNativePdfVectors(
     pdf.setFontSize(pxToPt(cornerFontPx));
 
     const setCornerColor = (idx: number) => {
-      if (coordDisplayMode === 'GEO') {
+      if (coordDisplayMode === 'GEO' || coordDisplayMode === 'GEO_DD') {
         pdf.setTextColor(8, 47, 73);
       } else if (coordDisplayMode === 'UTM') {
         pdf.setTextColor(2, 44, 34);
@@ -1319,7 +1440,7 @@ export function renderPrintSheetNativePdfVectors(
     }
   }
 
-  // 5B. Geographic (Lat / Long DMS) Ticks and Labels in the Collar
+  // 5B. Geographic (Lat / Long DMS or DD) Ticks and Labels in the Collar
   if (showDmsGraticule) {
     pdf.setDrawColor(2, 132, 199); // #0284c7
     pdf.setLineWidth(0.32);
@@ -1327,8 +1448,13 @@ export function renderPrintSheetNativePdfVectors(
     pdf.setFontSize(pxToPt(11.5));
     pdf.setTextColor(12, 74, 110); // #0c4a6e
 
+    const formatGraticuleVal = (arcSec: number, isLat: boolean) =>
+      coordDisplayMode === 'GEO_DD'
+        ? `${(arcSec / 3600).toFixed(4)}°`
+        : formatArcSecDms(arcSec, isLat);
+
     for (const item of geoLinesLon) {
-      const dmsLabel = formatArcSecDms(item.value, false);
+      const dmsLabel = formatGraticuleVal(item.value, false);
       if (item.topEdgeNormX !== null) {
         const lineX = mapLeft + item.topEdgeNormX * mapWidth;
         if (lineX >= mapLeft + 15 && lineX <= mapLeft + mapWidth - 15) {
@@ -1350,7 +1476,7 @@ export function renderPrintSheetNativePdfVectors(
     }
 
     for (const item of geoLinesLat) {
-      const dmsLabel = formatArcSecDms(item.value, true);
+      const dmsLabel = formatGraticuleVal(item.value, true);
       if (item.leftEdgeNormY !== null) {
         const lineY = mapTop + item.leftEdgeNormY * mapHeight;
         if (lineY >= mapTop + 28 && lineY <= mapTop + mapHeight - 28) {
@@ -1432,22 +1558,38 @@ export function renderPrintSheetNativePdfVectors(
   });
 
   // ============================================================================
-  // 7. MINIMALIST 3-BOX CARTOGRAPHIC FOOTER (SCALEBAR, NORTH DIAGRAM, LEGEND)
+  // 7. MINIMALIST 3-BOX CARTOGRAPHIC FOOTER (UNIFIED WITH CANVAS VIA PrintLayoutSpecMm)
   // ============================================================================
-  const footerTop = mapTop + mapHeight + collarSizePx + 8;
-  const totalFooterW = canvasW - 2 * outerMarginPx;
-  const boxH = footerHeight - 6;
-  const gap = isLand ? 10 : 8;
-  const footerWidthScale = totalFooterW / (isLand ? 1678 : 1164);
+  const footerTop = layoutSpec.footerTopMm * layoutSpec.logicalPxPerMmY;
+  const boxH = layoutSpec.boxH_mm * layoutSpec.logicalPxPerMmY;
   const boxScaleMul = isLand ? Math.min(fontScaleMul, 1.08) : Math.min(fontScaleMul, 1.0);
 
-  const box1W = Math.round((isLand ? 356 : 280) * footerWidthScale);
-  const box2W = Math.round((isLand ? 886 : 588) * footerWidthScale);
-  const box3W = totalFooterW - box1W - box2W - 2 * gap;
+  const box1X = layoutSpec.box1RectMm.xMm * layoutSpec.logicalPxPerMmX;
+  const box1W = layoutSpec.box1RectMm.wMm * layoutSpec.logicalPxPerMmX;
+  const box2X = layoutSpec.box2RectMm.xMm * layoutSpec.logicalPxPerMmX;
+  const box2W = layoutSpec.box2RectMm.wMm * layoutSpec.logicalPxPerMmX;
+  const box3X = layoutSpec.box3RectMm.xMm * layoutSpec.logicalPxPerMmX;
+  const box3W = layoutSpec.box3RectMm.wMm * layoutSpec.logicalPxPerMmX;
 
-  const box1X = outerMarginPx;
-  const box2X = box1X + box1W + gap;
-  const box3X = box2X + box2W + gap;
+  const legend = buildUnifiedFooterLegendData({
+    scaleRatio,
+    coordDisplayMode,
+    datum,
+    datumName,
+    mapZone,
+    isSouthHemi,
+    centerUtm: coverage.centerUtm,
+    centerLatLon,
+    magneticDeclinationDeg: gridConvergenceInfo.magneticDeclinationDeg,
+    convergenceAbsDeg: gridConvergenceInfo.convergenceAbsDeg,
+    convergenceDirection: gridConvergenceInfo.direction,
+    gmAngleDeg: gridConvergenceInfo.gmAngleDeg,
+    gmAngleAbsDeg: gridConvergenceInfo.gmAngleAbsDeg,
+    useOpenTopoForPrint,
+    printMapSourceMode,
+    effectiveOnlineProvider,
+    showRasterForPrint,
+  });
 
   // ----------------------------------------------------------------------------
   // BOX 1 (LEFT): SKALA PETA & GRAPHIC BAR SCALE
@@ -1467,23 +1609,25 @@ export function renderPrintSheetNativePdfVectors(
 
     pdf.setFontSize(pxToPt(isLand ? 19.5 : 17.5, boxScaleMul));
     pdf.setTextColor(15, 23, 42);
-    drawVecText(`SKALA 1:${scaleRatio.toLocaleString('id-ID')}`, box1X + 12, footerTop + 56);
+    drawVecText(legend.scaleText, box1X + 12, footerTop + 56, {
+      maxWidth: mw(box1W - 24),
+    });
 
-    const cmToMeters = Math.round(scaleRatio / 100);
-    const kmToCm = (100000 / scaleRatio).toFixed(1).replace(/\.0$/, '');
     pdf.setFontSize(pxToPt(isLand ? 12.5 : 11.5, boxScaleMul));
     pdf.setTextColor(30, 41, 59);
-    drawVecText(
-      `1 cm = ${cmToMeters.toLocaleString('id-ID')} m (1 km = ${kmToCm} cm)`,
-      box1X + 12,
-      footerTop + 82
-    );
+    drawVecText(legend.scaleComparisonText, box1X + 12, footerTop + 82, {
+      maxWidth: mw(box1W - 24),
+    });
 
     const barStartY = footerTop + 124;
     const barStartX = box1X + 16;
     const metersPerPxCanvas = coverage.groundWidthMeters / mapWidth;
     const stepUnit = Math.round(scaleRatio / 100);
     const barSteps = [stepUnit, stepUnit, stepUnit * 2];
+    const maxAvailBarPx = Math.max(40, box1W - 36);
+    const totalRawBarPx = barSteps.reduce((acc, s) => acc + s / metersPerPxCanvas, 0);
+    const barClampScale = totalRawBarPx > maxAvailBarPx ? maxAvailBarPx / totalRawBarPx : 1;
+
     let currentX = barStartX;
     let currentDist = 0;
 
@@ -1494,7 +1638,7 @@ export function renderPrintSheetNativePdfVectors(
 
     for (let i = 0; i < barSteps.length; i++) {
       const stepMeters = barSteps[i];
-      const stepPx = stepMeters / metersPerPxCanvas;
+      const stepPx = (stepMeters / metersPerPxCanvas) * barClampScale;
       currentDist += stepMeters;
 
       if (i % 2 === 0) {
@@ -1518,7 +1662,7 @@ export function renderPrintSheetNativePdfVectors(
   }
 
   // ----------------------------------------------------------------------------
-  // BOX 2 (CENTER): DIAGRAM UTARA, DEKLINASI, GRID CONVERGENCE & GMA
+  // BOX 2 (CENTER): DIAGRAM UTARA, DEKLINASI (δ), GRID CONVERGENCE (γ), GMA & WMM-2025
   // ----------------------------------------------------------------------------
   if (showNorthArrow) {
     pdf.setFillColor(255, 255, 255);
@@ -1534,47 +1678,14 @@ export function renderPrintSheetNativePdfVectors(
     drawVecText(
       'DIAGRAM UTARA, DEKLINASI, GRID CONVERGENCE & GMA',
       box2X + 10,
-      footerTop + 16
+      footerTop + 16,
+      { maxWidth: mw(box2W - 20) }
     );
 
-    const formatSecToDms = (totalSec: number) => {
-      const abs = Math.max(0, Math.round(Math.abs(totalSec)));
-      const d = Math.floor(abs / 3600);
-      const m = Math.floor((abs % 3600) / 60);
-      const s = abs % 60;
-      return `${d}° ${String(m).padStart(2, '0')}' ${String(s).padStart(2, '0')}"`;
-    };
-
-    const declDirLabel =
-      gridConvergenceInfo.magneticDeclinationDeg >= 0 ? 'Timur (E)' : 'Barat (W)';
-    const convDirLabel =
-      gridConvergenceInfo.direction === 'W' ? 'Barat (W)' : 'Timur (E)';
-    const gmaDirLabel =
-      gridConvergenceInfo.gmAngleDeg >= 0 ? 'Timur (E)' : 'Barat (W)';
-
-    const declDmsPure = `${formatAngleDms(
-      Math.abs(gridConvergenceInfo.magneticDeclinationDeg),
-      0
-    )} ${declDirLabel}`;
-    const convDmsPure = `${formatAngleDms(
-      gridConvergenceInfo.convergenceAbsDeg,
-      0
-    )} ${convDirLabel}`;
-    const gmaDmsOnly = formatAngleDms(gridConvergenceInfo.gmAngleAbsDeg, 0);
-    const gmaDmsPure = `${gmaDmsOnly} ${gmaDirLabel}`;
-
-    const gmaTotalSec = Math.round(gridConvergenceInfo.gmAngleAbsDeg * 3600);
-    const signedGmaSec = gridConvergenceInfo.gmAngleDeg >= 0 ? gmaTotalSec : -gmaTotalSec;
-    const sampleGridSec = 70 * 3600;
-    const sampleMagSec = sampleGridSec - signedGmaSec;
-    const sampleGridDms = formatSecToDms(sampleGridSec);
-    const sampleMagDms = formatSecToDms(sampleMagSec);
-
-    // Left Sub-Card inside Box 2: Visual Vector North Diagram
-    const diagX = box2X + 6;
-    const diagY = footerTop + 28;
-    const diagW = isLand ? 210 : 144;
-    const diagH = boxH - 34;
+    const diagX = layoutSpec.northDiagramRectMm.xMm * layoutSpec.logicalPxPerMmX;
+    const diagY = layoutSpec.northDiagramRectMm.yMm * layoutSpec.logicalPxPerMmY;
+    const diagW = layoutSpec.northDiagramRectMm.wMm * layoutSpec.logicalPxPerMmX;
+    const diagH = layoutSpec.northDiagramRectMm.hMm * layoutSpec.logicalPxPerMmY;
 
     pdf.setFillColor(255, 255, 255);
     pdf.setDrawColor(148, 163, 184);
@@ -1582,7 +1693,8 @@ export function renderPrintSheetNativePdfVectors(
     pdf.rect(mx(diagX), my(diagY), mw(diagW), mh(diagH), 'FD');
 
     pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(pxToPt(9.2, boxScaleMul));
+    const diagTitlePt = pxToPt(9.2, boxScaleMul);
+    pdf.setFontSize(diagTitlePt);
     pdf.setTextColor(15, 23, 42);
     drawVecText('DIAGRAM UTARA', diagX + diagW / 2, diagY + 12, { align: 'center' });
 
@@ -1595,10 +1707,10 @@ export function renderPrintSheetNativePdfVectors(
     const mnAngle = mnSign * 0.2;
     const tgtAngle = (70 * Math.PI) / 180;
 
-    const tnLen = diagH - 38;
+    const tnLen = Math.max(36, diagH - 38);
     const gnLen = tnLen - 6;
     const mnLen = tnLen - 14;
-    const tgtLen = tnLen - 12;
+    const tgtLen = Math.min(tnLen - 12, diagW * 0.48);
 
     const polarPt = (angRad: number, r: number): [number, number] => [
       vx + Math.sin(angRad) * r,
@@ -1616,22 +1728,25 @@ export function renderPrintSheetNativePdfVectors(
     pdf.setTextColor(21, 128, 61);
     drawVecText('GMA', gx2 - 2, gy2 + 3, { align: 'right' });
 
-    // Declination (δ) & Convergence (γ) ticks
+    // Declination (δ) vector callout (real Greek δ glyph, NEVER 'd')
     const [mx1, my1] = polarPt(0, 48);
     const [mx2, my2] = polarPt(mnAngle, 48);
     pdf.setDrawColor(15, 23, 42);
     pdf.setLineWidth(0.28);
     drawVecLine(mx1, my1, mx2, my2);
     drawVecLine((mx1 + mx2) / 2, (my1 + my2) / 2, vx - 22, vy - 53);
-    pdf.setTextColor(15, 23, 42);
-    drawVecText('d', vx - 24, vy - 50, { align: 'right' });
+    const symPt = pxToPt(9.5, boxScaleMul);
+    const symWidthMm = symPt * 0.352778 * 0.62;
+    drawVectorGreekSymbol('delta', mx(vx - 24) - symWidthMm, my(vy - 50), symPt, [15, 23, 42]);
 
+    // Grid Convergence (γ) vector callout (real Greek γ glyph, NEVER 'g')
     const [cx1, cy1] = polarPt(gnAngle, 60);
     const [cx2, cy2] = polarPt(0, 60);
+    pdf.setDrawColor(15, 23, 42);
+    pdf.setLineWidth(0.28);
     drawVecLine(cx1, cy1, cx2, cy2);
     drawVecLine((cx1 + cx2) / 2, (cy1 + cy2) / 2, vx - 22, vy - 70);
-    pdf.setTextColor(3, 105, 161);
-    drawVecText('g', vx - 24, vy - 67, { align: 'right' });
+    drawVectorGreekSymbol('gamma', mx(vx - 24) - symWidthMm, my(vy - 67), symPt, [3, 105, 161]);
 
     // 4 Main Rays: GN, TN, MN, Tgt
     const [gnTipX, gnTipY] = polarPt(gnAngle, gnLen);
@@ -1657,55 +1772,69 @@ export function renderPrintSheetNativePdfVectors(
     drawVecLine(vx, vy, tgtTipX, tgtTipY);
     drawVecText('Tgt', tgtTipX + 3, tgtTipY + 2, { align: 'left' });
 
-    // Right Sub-Panel inside Box 2: Declination, Grid Convergence, GMA & Usage Example
-    const infoX = diagX + diagW + 10;
-    const infoW = box2W - diagW - 22;
+    // Right Sub-Panel inside Box 2: Declination (δ), Grid Convergence (γ), GMA, WMM-2025 & Usage Example
+    const infoX = layoutSpec.northInfoRectMm.xMm * layoutSpec.logicalPxPerMmX;
+    const infoW = layoutSpec.northInfoRectMm.wMm * layoutSpec.logicalPxPerMmX;
 
+    const infoFontPt = pxToPt(isLand ? 10.8 : 9.8, boxScaleMul);
     pdf.setFont('courier', 'bold');
-    pdf.setFontSize(pxToPt(isLand ? 11.2 : 10.2, boxScaleMul));
-    pdf.setTextColor(15, 23, 42);
-    drawVecText(`• Deklinasi Magnetik: ${declDmsPure}`, infoX, footerTop + 44);
-
-    pdf.setTextColor(3, 105, 161);
-    drawVecText(`• Grid Convergence: ${convDmsPure}`, infoX, footerTop + 62);
+    pdf.setFontSize(infoFontPt);
+    drawVecMixedGreekText(
+      legend.declinationLabelWithSymbol,
+      infoX,
+      footerTop + 41,
+      infoFontPt,
+      [15, 23, 42]
+    );
+    drawVecMixedGreekText(
+      legend.convergenceLabelWithSymbol,
+      infoX,
+      footerTop + 57,
+      infoFontPt,
+      [3, 105, 161]
+    );
 
     pdf.setTextColor(6, 78, 59);
-    drawVecText(`• Grid Magnetic Angle (GMA): ${gmaDmsPure}`, infoX, footerTop + 80);
+    drawVecText(legend.gmaLabelWithSymbol, infoX, footerTop + 73, {
+      maxWidth: mw(infoW - 8),
+    });
 
-    const guideBoxY = footerTop + 90;
-    const guideBoxH = boxH - 96;
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(pxToPt(isLand ? 9.2 : 8.6, boxScaleMul));
+    pdf.setTextColor(71, 85, 105);
+    drawVecText(legend.wmmModelAndDateLine, infoX, footerTop + 88, {
+      maxWidth: mw(infoW - 8),
+    });
+
+    const guideBoxY = footerTop + 95;
+    const guideBoxH = Math.max(42, boxH - 101);
     pdf.setFillColor(248, 250, 252);
     pdf.setDrawColor(100, 116, 139);
     pdf.setLineWidth(0.24);
     pdf.rect(mx(infoX), my(guideBoxY), mw(infoW), mh(guideBoxH), 'FD');
 
-    const opC2G = gridConvergenceInfo.gmAngleDeg >= 0 ? '+' : '-';
-    const opG2C = gridConvergenceInfo.gmAngleDeg >= 0 ? '-' : '+';
-
     pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(pxToPt(isLand ? 10.2 : 9.5, boxScaleMul));
+    pdf.setFontSize(pxToPt(isLand ? 10.0 : 9.2, boxScaleMul));
     pdf.setTextColor(15, 23, 42);
-    drawVecText('CONTOH CARA PENGGUNAAN (SATUAN DMS):', infoX + 6, guideBoxY + 15);
+    drawVecText('CONTOH CARA PENGGUNAAN (SATUAN DMS):', infoX + 6, guideBoxY + 14, {
+      maxWidth: mw(infoW - 12),
+    });
 
     pdf.setFont('courier', 'bold');
-    pdf.setFontSize(pxToPt(isLand ? 9.8 : 9.0, boxScaleMul));
+    pdf.setFontSize(pxToPt(isLand ? 9.5 : 8.8, boxScaleMul));
     pdf.setTextColor(21, 128, 61);
-    drawVecText(
-      `• Kompas -> Peta: Azimut MN ${opC2G} ${gmaDmsOnly} (${sampleMagDms} -> ${sampleGridDms})`,
-      infoX + 6,
-      guideBoxY + 34
-    );
+    drawVecText(legend.sampleCompassToMapText, infoX + 6, guideBoxY + 32, {
+      maxWidth: mw(infoW - 12),
+    });
 
     pdf.setTextColor(29, 78, 216);
-    drawVecText(
-      `• Peta -> Kompas: Azimut GN ${opG2C} ${gmaDmsOnly} (${sampleGridDms} -> ${sampleMagDms})`,
-      infoX + 6,
-      guideBoxY + 52
-    );
+    drawVecText(legend.sampleMapToCompassText, infoX + 6, guideBoxY + 49, {
+      maxWidth: mw(infoW - 12),
+    });
   }
 
   // ----------------------------------------------------------------------------
-  // BOX 3 (RIGHT): KOORDINAT, DATUM & PUSAT LEMBAR PETA
+  // BOX 3 (RIGHT): KOORDINAT, DATUM, PUSAT LEMBAR & ATRIBUSI
   // ----------------------------------------------------------------------------
   pdf.setFillColor(255, 255, 255);
   pdf.setDrawColor(71, 85, 105);
@@ -1717,59 +1846,64 @@ export function renderPrintSheetNativePdfVectors(
   pdf.setFont('helvetica', 'bold');
   pdf.setFontSize(pxToPt(12, boxScaleMul));
   pdf.setTextColor(255, 255, 255);
-  drawVecText('KOORDINAT & DATUM', box3X + 10, footerTop + 16);
+  drawVecText('KOORDINAT & DATUM', box3X + 10, footerTop + 16, {
+    maxWidth: mw(box3W - 20),
+  });
 
-  const coordSysValue =
-    coordDisplayMode === 'UTM'
-      ? `UTM Zona ${mapZone}${isSouthHemi ? 'S' : 'N'}`
-      : coordDisplayMode === 'GEO'
-      ? 'Geografis (Lat/Long DMS)'
-      : coordDisplayMode === 'BOTH'
-      ? `UTM ${mapZone}${isSouthHemi ? 'S' : 'N'} & Geografis DMS`
-      : 'Tanpa Grid Koordinat';
-
-  const yRow1 = openTopoAttribution.active ? footerTop + 43 : footerTop + 48;
-  const yRow2 = openTopoAttribution.active ? footerTop + 63 : footerTop + 72;
-  const yRow3 = openTopoAttribution.active ? footerTop + 84 : footerTop + 98;
-  const yRow4 = openTopoAttribution.active ? footerTop + 102 : footerTop + 118;
-  const yRow5 = openTopoAttribution.active ? footerTop + 120 : footerTop + 138;
+  const yRow1 = legend.attributionActive ? footerTop + 41 : footerTop + 48;
+  const yRow2 = legend.attributionActive ? footerTop + 59 : footerTop + 72;
+  const yRow3 = legend.attributionActive ? footerTop + 78 : footerTop + 98;
+  const yRow4 = legend.attributionActive ? footerTop + 95 : footerTop + 118;
+  const yRow5 = legend.attributionActive ? footerTop + 112 : footerTop + 138;
+  const box3ContentW_mm = mw(Math.max(40, box3W - 20));
 
   pdf.setFont('helvetica', 'bold');
-  pdf.setFontSize(pxToPt(isLand ? 11.2 : 10.2, boxScaleMul));
+  pdf.setFontSize(pxToPt(isLand ? 10.8 : 9.8, boxScaleMul));
   pdf.setTextColor(15, 23, 42);
-  drawVecText(`• SISTEM KOORDINAT: ${coordSysValue}`, box3X + 10, yRow1);
+  drawVecText(`• SISTEM KOORDINAT: ${legend.coordSysValue}`, box3X + 10, yRow1, {
+    maxWidth: box3ContentW_mm,
+  });
 
   pdf.setTextColor(30, 41, 59);
-  drawVecText(`• DATUM: ${datumName}`, box3X + 10, yRow2);
+  drawVecText(`• DATUM: ${legend.datumName}`, box3X + 10, yRow2, {
+    maxWidth: box3ContentW_mm,
+  });
 
   pdf.setTextColor(15, 23, 42);
-  drawVecText('• PUSAT LEMBAR PETA:', box3X + 10, yRow3);
+  drawVecText('• PUSAT LEMBAR PETA:', box3X + 10, yRow3, {
+    maxWidth: box3ContentW_mm,
+  });
 
   pdf.setFont('courier', 'bold');
-  pdf.setFontSize(pxToPt(isLand ? 10.8 : 9.8, boxScaleMul));
+  pdf.setFontSize(pxToPt(isLand ? 10.4 : 9.4, boxScaleMul));
   pdf.setTextColor(6, 78, 59);
-  drawVecText(
-    `  UTM: ${Math.round(coverage.centerUtm[0])} mE, ${Math.round(coverage.centerUtm[1])} mN`,
-    box3X + 10,
-    yRow4
-  );
+  drawVecText(legend.centerUtmLine, box3X + 10, yRow4, {
+    maxWidth: box3ContentW_mm,
+  });
 
   pdf.setTextColor(12, 74, 110);
-  drawVecText(
-    `  DMS: ${formatDMS(centerLatLon.lat, true)}, ${formatDMS(centerLatLon.lon, false)}`,
-    box3X + 10,
-    yRow5
-  );
+  drawVecText(legend.centerGeoLine, box3X + 10, yRow5, {
+    maxWidth: box3ContentW_mm,
+  });
 
-  if (openTopoAttribution.active) {
+  if (legend.attributionActive && legend.attributionFooterText) {
+    const dividerY = footerTop + 123;
     pdf.setDrawColor(203, 213, 225);
     pdf.setLineWidth(0.2);
-    drawVecLine(box3X + 10, footerTop + 131, box3X + box3W - 10, footerTop + 131);
+    drawVecLine(box3X + 10, dividerY, box3X + box3W - 10, dividerY);
 
     pdf.setFont('helvetica', 'bold');
-    pdf.setFontSize(pxToPt(isLand ? 9.2 : 8.8, boxScaleMul));
+    pdf.setFontSize(pxToPt(isLand ? 8.8 : 8.2, boxScaleMul));
     pdf.setTextColor(4, 120, 87);
-    drawVecText(openTopoAttribution.footerCreditText, box3X + 10, footerTop + 148);
+    const wrappedAttr =
+      typeof pdf.splitTextToSize === 'function'
+        ? (pdf.splitTextToSize(legend.attributionFooterText, box3ContentW_mm) as string[]).slice(0, 2)
+        : [legend.attributionFooterText];
+    wrappedAttr.forEach((line, idx) => {
+      drawVecText(line, box3X + 10, dividerY + 14 + idx * 12, {
+        maxWidth: box3ContentW_mm,
+      });
+    });
   }
 
   return {

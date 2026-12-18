@@ -11,6 +11,24 @@
 
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { getElevationAt } from '../services/elevationService';
+import {
+  ALL_PRINT_PAPER_SIZES,
+  computePrintLayoutSpecMm,
+  getPaperDimensionsMm,
+  normalizePrintPaperSize,
+  PRINT_LOGICAL_PX_PER_MM,
+  PRINT_PAPER_SPECS_MM,
+  type PrintPaperSize,
+} from './printLayoutSpec';
+
+export {
+  ALL_PRINT_PAPER_SIZES,
+  computePrintLayoutSpecMm,
+  getPaperDimensionsMm,
+  normalizePrintPaperSize,
+  PRINT_PAPER_SPECS_MM,
+};
+export type { PrintPaperSize };
 
 export interface MapCalibration {
   name: string;
@@ -3174,8 +3192,6 @@ export function generateWorldFileContent(affine: AffineModel): string {
 // 4. A4 MAP CROPPING & PRINT CALCULATIONS
 // ==========================================
 
-export type PrintPaperSize = 'A4' | 'A3';
-
 export interface A4PrintCoverage {
   paperSize: PrintPaperSize;
   scaleRatio: number;
@@ -3202,10 +3218,9 @@ export interface A4PrintCoverage {
 
 /**
  * Calculates real-world ground coverage and neatline grid coordinates
- * for printing on standard ISO A4 (210 x 297 mm) or ISO A3 (297 x 420 mm) paper
- * at chosen scale (default 1:25.000).
- * Uses the exact neatline box dimensions from calculateHighDpiPrintDimensions so that
- * horizontal and vertical scales are 100% isotropic (1 mm on paper = 25 m on ground in both axes).
+ * for printing on A4, F4 (Folio), or A3 paper at chosen scale (default 1:25.000).
+ * Uses the exact physical-millimeter neatline box dimensions from computePrintLayoutSpecMm
+ * so horizontal and vertical scales are 100% isotropic across every paper size & DPI.
  */
 export function calculateA4PrintCoverage(
   centerUtm: [number, number],
@@ -3214,28 +3229,13 @@ export function calculateA4PrintCoverage(
   snapTo1kmGrid: boolean = true,
   paperSize: PrintPaperSize = 'A4'
 ): A4PrintCoverage {
-  const isLand = orientation === 'landscape';
-  const isA3 = paperSize === 'A3';
-  const paperWidthMm = isA3 ? (isLand ? 420 : 297) : isLand ? 297 : 210;
-  const paperHeightMm = isA3 ? (isLand ? 297 : 420) : isLand ? 210 : 297;
+  const safePaper = normalizePrintPaperSize(paperSize);
+  const dims150 = calculateHighDpiPrintDimensions(orientation, 150, safePaper);
+  const paperWidthMm = dims150.paperWidthMm;
+  const paperHeightMm = dims150.paperHeightMm;
 
-  // Exact logical neatline frame matching drawPrintPreview & calculateHighDpiPrintDimensions:
-  // A4 Base canvas: 1754x1240 (landscape) or 1240x1754 (portrait)
-  // A3 Base canvas: 2480x1754 (landscape) or 1754x2480 (portrait)
-  const baseWidthPx = isA3 ? (isLand ? 2480 : 1754) : isLand ? 1754 : 1240;
-  const baseHeightPx = isA3 ? (isLand ? 1754 : 2480) : isLand ? 1240 : 1754;
-  const outerMarginPx = 38;
-  const collarSizePx = 36;
-  const headerHeight = 62;
-  const footerHeight = isLand ? 168 : 178;
-
-  const mapLeft = outerMarginPx + collarSizePx; // 74
-  const mapTop = outerMarginPx + headerHeight + 6 + collarSizePx; // 142
-  const mapWidthPx = baseWidthPx - 2 * mapLeft;
-  const mapHeightPx = baseHeightPx - mapTop - outerMarginPx - footerHeight - collarSizePx;
-
-  const mapWidthMm = Number(((mapWidthPx / baseWidthPx) * paperWidthMm).toFixed(4));
-  const mapHeightMm = Number(((mapHeightPx / baseHeightPx) * paperHeightMm).toFixed(4));
+  const mapWidthMm = Number(dims150.mapFrameMm.mapW.toFixed(4));
+  const mapHeightMm = Number(dims150.mapFrameMm.mapH.toFixed(4));
 
   // Real ground meters covered by the map body:
   // mm * (scaleRatio / 1000) = meters
@@ -3309,7 +3309,7 @@ export function calculateA4PrintCoverage(
       : [0, 25000, 50000, 100000];
 
   return {
-    paperSize,
+    paperSize: safePaper,
     scaleRatio,
     scaleLabel: `1:${scaleRatio.toLocaleString()}`,
     orientation,
@@ -3611,52 +3611,42 @@ export function calculateHighDpiPrintDimensions(
 ): HighDpiPrintDimensions {
   const safeDpi = Math.max(75, Math.min(600, Math.round(dpi)));
   const dpiScale = safeDpi / 150;
-  const isLand = orientation === 'landscape';
-  const isA3 = paperSize === 'A3';
+  const safePaper = normalizePrintPaperSize(paperSize);
+  const spec = computePrintLayoutSpecMm(safePaper, orientation);
 
-  const baseWidthPx = isA3 ? (isLand ? 2480 : 1754) : isLand ? 1754 : 1240;
-  const baseHeightPx = isA3 ? (isLand ? 1754 : 2480) : isLand ? 1240 : 1754;
+  const baseWidthPx = spec.logicalWidthPx;
+  const baseHeightPx = spec.logicalHeightPx;
 
-  // Standard ISO A4 (297x210 mm) & ISO A3 (420x297 mm) converted with exact MM_TO_PT = 72 / 25.4
-  const paperWidthMm = isA3 ? (isLand ? 420 : 297) : isLand ? 297 : 210;
-  const paperHeightMm = isA3 ? (isLand ? 297 : 420) : isLand ? 210 : 297;
+  const paperWidthMm = spec.pageW_mm;
+  const paperHeightMm = spec.pageH_mm;
   const pageWidthPt = Number((paperWidthMm * MM_TO_PT).toFixed(3));
   const pageHeightPt = Number((paperHeightMm * MM_TO_PT).toFixed(3));
 
-  // Absolute physical pixel calculation based on target DPI (e.g. ~2339x1654 px for A4 200 DPI, 1754x1240 px for 150 DPI)
   const widthPx = Math.round(baseWidthPx * dpiScale);
   const heightPx = Math.round(baseHeightPx * dpiScale);
 
-  // Logical inner map viewport geometry matching drawPrintPreview in MapCropPrintModal.tsx
-  // (strictly the inner map canvas rectangle, excluding border stroke padding and exterior collar margins)
-  const outerMarginPx = 38;
-  const collarSizePx = 36;
-  const headerHeight = 62;
-  const footerHeight = isLand ? 168 : 178;
+  const mapLeft = Math.round(spec.mapRectMm.xMm * PRINT_LOGICAL_PX_PER_MM);
+  const mapTop = Math.round(spec.mapRectMm.yMm * PRINT_LOGICAL_PX_PER_MM);
+  const mapWidth = baseWidthPx - 2 * mapLeft;
+  const footerLogicalH = Math.round(spec.footerHeightMm * PRINT_LOGICAL_PX_PER_MM);
+  const outerLogicalM = Math.round(spec.outerMarginMm * PRINT_LOGICAL_PX_PER_MM);
+  const collarLogicalM = Math.round(spec.collarMm * PRINT_LOGICAL_PX_PER_MM);
+  const footerGapLogical = Math.round(spec.footerGapMm * PRINT_LOGICAL_PX_PER_MM);
+  const mapHeight =
+    baseHeightPx - mapTop - outerLogicalM - footerLogicalH - footerGapLogical - collarLogicalM;
 
-  const mapLeft = outerMarginPx + collarSizePx; // 74
-  const mapTop = outerMarginPx + headerHeight + 6 + collarSizePx; // 142
-  const mapWidth = baseWidthPx - 2 * (outerMarginPx + collarSizePx);
-  const mapHeight = baseHeightPx - mapTop - outerMarginPx - footerHeight - collarSizePx;
-
-  // Exact inner map rectangle (mapX, mapY, mapW, mapH) in millimeters on the page
   const mapX = (mapLeft / baseWidthPx) * paperWidthMm;
   const mapY = (mapTop / baseHeightPx) * paperHeightMm;
   const mapW = (mapWidth / baseWidthPx) * paperWidthMm;
   const mapH = (mapHeight / baseHeightPx) * paperHeightMm;
 
-  // Exact ISO 32000-1 /BBox [llx lly urx ury] in bottom-up PDF points using MM_TO_PT = 72 / 25.4:
-  //   llx = mapX * MM_TO_PT
-  //   lly = (pageHeightMm - (mapY + mapH)) * MM_TO_PT
-  //   urx = (mapX + mapW) * MM_TO_PT
-  //   ury = (pageHeightMm - mapY) * MM_TO_PT
   const llx = Number((mapX * MM_TO_PT).toFixed(4));
   const lly = Number(((paperHeightMm - (mapY + mapH)) * MM_TO_PT).toFixed(4));
   const urx = Number(((mapX + mapW) * MM_TO_PT).toFixed(4));
   const ury = Number(((paperHeightMm - mapY) * MM_TO_PT).toFixed(4));
 
   return {
-    paperSize,
+    paperSize: safePaper,
     dpi: safeDpi,
     dpiScale,
     baseWidthPx,
@@ -6357,7 +6347,7 @@ export function getPrintCornerCoordinates(
   zone: number = 49,
   isSouthHemi: boolean = true,
   datum: 'WGS84' | 'DGN95' = 'WGS84',
-  coordDisplayMode: 'UTM' | 'GEO' | 'BOTH' | 'NONE' = 'UTM',
+  coordDisplayMode: 'UTM' | 'GEO' | 'GEO_DD' | 'BOTH' | 'NONE' = 'UTM',
   overrideCornerLatLons?: {
     nw: { lat: number; lon: number };
     ne: { lat: number; lon: number };
@@ -6397,8 +6387,11 @@ export function getPrintCornerCoordinates(
     const northingText = `${northing} mN`;
     const latDms = formatDMS(lat, true);
     const lonDms = formatDMS(lon, false);
+    const latDd = `${lat.toFixed(6)}°`;
+    const lonDd = `${lon.toFixed(6)}°`;
     const utmText = `${eastingText}, ${northingText}`;
     const dmsText = `${latDms}, ${lonDms}`;
+    const ddText = `${latDd}, ${lonDd}`;
 
     let primaryText = '';
     let secondaryText = '';
@@ -6413,6 +6406,10 @@ export function getPrintCornerCoordinates(
       primaryText = dmsText;
       verticalTexts.push(lonDms);
       horizontalTexts.push(latDms);
+    } else if (coordDisplayMode === 'GEO_DD') {
+      primaryText = ddText;
+      verticalTexts.push(lonDd);
+      horizontalTexts.push(latDd);
     } else if (coordDisplayMode === 'BOTH') {
       primaryText = utmText;
       secondaryText = dmsText;
@@ -9846,7 +9843,7 @@ export function normalizeFixedTacticalPrintScale(
 }
 
 export interface OnMapPrintBoundingBoxInput {
-  paperSize: 'A4' | 'A3';
+  paperSize: PrintPaperSize;
   orientation: 'landscape' | 'portrait';
   viewportWidth: number;
   viewportHeight: number;
@@ -9862,7 +9859,7 @@ export interface OnMapPrintBoundingBoxInput {
 }
 
 export interface OnMapPrintBoundingBoxSpec {
-  paperSize: 'A4' | 'A3';
+  paperSize: PrintPaperSize;
   orientation: 'landscape' | 'portrait';
   scaleRatio: FixedTacticalPrintScale;
   paperWidthMm: number;
@@ -9887,19 +9884,16 @@ export interface OnMapPrintBoundingBoxSpec {
 export function computeOnMapPrintBoundingBoxSpec(
   input: OnMapPrintBoundingBoxInput
 ): OnMapPrintBoundingBoxSpec {
-  const isA3 = input.paperSize === 'A3';
-  const isLandscape = input.orientation === 'landscape';
+  const normalizedPaper = normalizePrintPaperSize(input.paperSize);
   const scaleRatio = normalizeFixedTacticalPrintScale(input.scaleRatio);
 
-  const basePaperW = isA3 ? 420 : 297;
-  const basePaperH = isA3 ? 297 : 210;
-  const basePrintW = isA3 ? 355 : 247;
-  const basePrintH = isA3 ? 247 : 165;
-
-  const paperWidthMm = isLandscape ? basePaperW : basePaperH;
-  const paperHeightMm = isLandscape ? basePaperH : basePaperW;
-  const printableWidthMm = isLandscape ? basePrintW : basePrintH;
-  const printableHeightMm = isLandscape ? basePrintH : basePrintW;
+  const { paperWidthMm, paperHeightMm } = getPaperDimensionsMm(
+    normalizedPaper,
+    input.orientation
+  );
+  const layoutSpecMm = computePrintLayoutSpecMm(normalizedPaper, input.orientation);
+  const printableWidthMm = Math.round(layoutSpecMm.mapRectMm.wMm);
+  const printableHeightMm = Math.round(layoutSpecMm.mapRectMm.hMm);
 
   const aspectRatio = Number((paperWidthMm / paperHeightMm).toFixed(4));
 
@@ -10001,7 +9995,8 @@ export function computeOnMapPrintBoundingBoxSpec(
     }
   }
 
-  const sizeFactor = isA3 ? 0.72 : 0.6;
+  const sizeFactor =
+    normalizedPaper === 'A3' ? 0.72 : normalizedPaper === 'F4' ? 0.65 : 0.6;
   const maxW = Math.max(180, vw * sizeFactor);
   const maxH = Math.max(140, Math.max(180, vh - 96) * sizeFactor);
 
@@ -10036,7 +10031,7 @@ export function computeOnMapPrintBoundingBoxSpec(
 }
 
 export interface FitMapViewportToPrintBoxInput {
-  paperSize: 'A4' | 'A3';
+  paperSize: PrintPaperSize;
   orientation: 'landscape' | 'portrait';
   scaleRatio: number;
   centerUtm: [number, number];
@@ -10050,7 +10045,7 @@ export interface FitMapViewportToPrintBoxInput {
 }
 
 export interface FitMapViewportToPrintBoxResult {
-  paperSize: 'A4' | 'A3';
+  paperSize: PrintPaperSize;
   orientation: 'landscape' | 'portrait';
   scaleRatio: FixedTacticalPrintScale;
   groundWidthMeters: number;
@@ -10090,11 +10085,10 @@ export function fitMapViewportToPrintBoundingBox(
   input: FitMapViewportToPrintBoxInput
 ): FitMapViewportToPrintBoxResult {
   const scaleRatio = normalizeFixedTacticalPrintScale(input.scaleRatio);
-  const isA3 = input.paperSize === 'A3';
-  const isLandscape = input.orientation === 'landscape';
-
-  const paperWidthMm = isA3 ? (isLandscape ? 420 : 297) : isLandscape ? 297 : 210;
-  const paperHeightMm = isA3 ? (isLandscape ? 297 : 420) : isLandscape ? 210 : 297;
+  const { paperWidthMm, paperHeightMm } = getPaperDimensionsMm(
+    normalizePrintPaperSize(input.paperSize),
+    input.orientation
+  );
 
   const groundWidthMeters = Math.round((paperWidthMm / 1000) * scaleRatio);
   const groundHeightMeters = Math.round((paperHeightMm / 1000) * scaleRatio);
@@ -10267,7 +10261,7 @@ export function computeUnifiedLayerManagerSummary(
 // ============================================================================
 
 export interface MainMapPrintBoxSyncInput {
-  paperSize: 'A4' | 'A3';
+  paperSize: PrintPaperSize;
   orientation: 'landscape' | 'portrait';
   scaleRatio?: number;
   boxCenterUtm?: [number, number] | null;
@@ -10285,7 +10279,7 @@ export interface MainMapPrintBoxSyncInput {
 }
 
 export interface MainMapPrintBoxSyncState {
-  paperSize: 'A4' | 'A3';
+  paperSize: PrintPaperSize;
   orientation: 'landscape' | 'portrait';
   centerUtm: [number, number];
   centerLatLon: { lat: number; lon: number };

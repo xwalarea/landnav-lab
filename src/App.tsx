@@ -96,6 +96,7 @@ import {
   captureMainMapPrintBoxSyncState,
   MainMapPrintBoxSyncState,
   FixedTacticalPrintScale,
+  PrintPaperSize,
   computeWaypointViewJumpState,
   sanitizeCorruptedSpatialData,
   validateMapCatalogEntry,
@@ -127,6 +128,11 @@ import {
   computeRightSidebarToolsMenuState,
 } from './utils/geo';
 import {
+  PRINT_PAPER_SIZE_STORAGE_KEY,
+  normalizePrintPaperSize,
+  readSafeInitialPrintPaperSize,
+} from './utils/printLayoutSpec';
+import {
   GPS_AUTO_FOLLOW_PAN_OPTIONS,
   evaluateGpsCameraFollowAction,
   resolveLiveHeadingForHeadingUp,
@@ -144,6 +150,12 @@ import {
   deleteWaypointPhotosBatch,
   clearAllWaypointPhotos,
 } from './services/waypointPhotoStorage';
+import {
+  hydrateLicenseStateFromStorage,
+  isPrintPaperSizeAllowed,
+  isProActiveSync,
+  useLicenseStatus,
+} from './services/licenseService';
 import {
   MobileFloatingZoomHud,
   MobileFloatingZoomHudHandle,
@@ -661,6 +673,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    void hydrateLicenseStateFromStorage();
     getStoredCustomMapsAsync().then(() => {
       const validCatalog = getAllMaps();
       setAllMaps(validCatalog);
@@ -831,7 +844,33 @@ export default function App() {
   const isLandingOpen = isEmptyLandingState && !isPrintModeActive;
   const isWorkspaceActive = !isLandingOpen;
   const [isCropPrintModalOpen, setIsCropPrintModalOpen] = useState<boolean>(false);
-  const [printPaperSize, setPrintPaperSize] = useState<'A4' | 'A3'>('A4');
+  const { isProActive } = useLicenseStatus();
+  const [printPaperSize, setPrintPaperSize] = useState<PrintPaperSize>(() => {
+    const initial = readSafeInitialPrintPaperSize();
+    return isPrintPaperSizeAllowed(initial, isProActiveSync()) ? initial : 'A4';
+  });
+  useEffect(() => {
+    const normalized = normalizePrintPaperSize(printPaperSize);
+    if (normalized !== printPaperSize) {
+      setPrintPaperSize(normalized);
+      return;
+    }
+    if (!isProActive && !isPrintPaperSizeAllowed(normalized, false)) {
+      setPrintPaperSize('A4');
+    }
+  }, [isProActive, printPaperSize]);
+  const handleChangePrintPaperSize = useCallback((size: PrintPaperSize) => {
+    const normalized = normalizePrintPaperSize(size);
+    const nextAllowed = isPrintPaperSizeAllowed(normalized, isProActiveSync()) ? normalized : 'A4';
+    setPrintPaperSize(nextAllowed);
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(PRINT_PAPER_SIZE_STORAGE_KEY, nextAllowed);
+      }
+    } catch {
+      // Ignore storage error
+    }
+  }, []);
   const [printOrientation, setPrintOrientation] = useState<'landscape' | 'portrait'>('landscape');
   const [printScaleRatio, setPrintScaleRatio] = useState<FixedTacticalPrintScale>(25000);
   const [printBoxSyncState, setPrintBoxSyncState] = useState<MainMapPrintBoxSyncState | null>(null);
@@ -1108,16 +1147,25 @@ export default function App() {
 
   const handleOpenFullPrintModal = useCallback(
     (captured?: MainMapPrintBoxSyncState) => {
+      const proActive = isProActiveSync();
       if (captured) {
-        setPrintBoxSyncState(captured);
-        setPrintPaperSize(captured.paperSize);
+        const normalizedCaptured = normalizePrintPaperSize(captured.paperSize);
+        const safePaperSize: PrintPaperSize = isPrintPaperSizeAllowed(normalizedCaptured, proActive)
+          ? normalizedCaptured
+          : 'A4';
+        setPrintBoxSyncState({ ...captured, paperSize: safePaperSize });
+        setPrintPaperSize(safePaperSize);
         setPrintOrientation(captured.orientation);
         setPrintScaleRatio(captured.scaleRatio);
       } else {
+        const normalizedCurrent = normalizePrintPaperSize(printPaperSize);
+        const safePaperSize: PrintPaperSize = isPrintPaperSizeAllowed(normalizedCurrent, proActive)
+          ? normalizedCurrent
+          : 'A4';
         const w = typeof window !== 'undefined' ? window.innerWidth : 1280;
         const h = typeof window !== 'undefined' ? window.innerHeight - 80 : 760;
         const fallbackSync = captureMainMapPrintBoxSyncState({
-          paperSize: printPaperSize,
+          paperSize: safePaperSize,
           orientation: printOrientation,
           scaleRatio: printScaleRatio,
           viewportWidth: isDockedSidebarOpen ? w - 340 : w,
@@ -6109,7 +6157,7 @@ export default function App() {
                 printPaperSize={printPaperSize}
                 printOrientation={printOrientation}
                 onTogglePrintMode={handleTogglePrintMode}
-                onChangePrintPaperSize={setPrintPaperSize}
+                onChangePrintPaperSize={handleChangePrintPaperSize}
                 onChangePrintOrientation={setPrintOrientation}
                 onOpenCropPrintModal={handleTogglePrintMode}
                 onOpenGeoreferencer={() => {
@@ -6795,7 +6843,7 @@ export default function App() {
             printPaperSize={printPaperSize}
             printOrientation={printOrientation}
             printScaleRatio={printScaleRatio}
-            onChangePrintPaperSize={setPrintPaperSize}
+            onChangePrintPaperSize={handleChangePrintPaperSize}
             onChangePrintOrientation={setPrintOrientation}
             onChangePrintScaleRatio={setPrintScaleRatio}
             onClosePrintMode={() => setIsPrintModeActive(false)}

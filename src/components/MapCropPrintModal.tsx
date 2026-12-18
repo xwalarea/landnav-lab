@@ -1,4 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Printer,
   Download,
@@ -29,7 +30,9 @@ import {
   Unlock,
   Loader2,
   Check,
+  Share2,
 } from 'lucide-react';
+import { PaperSizeDropdown } from './PaperSizeDropdown';
 import { jsPDF } from 'jspdf';
 import { Capacitor } from '@capacitor/core';
 import {
@@ -50,7 +53,6 @@ import {
   latLonToUtm,
   getDatumInfo,
   A4PrintCoverage,
-  calculateGridConvergence,
   calculateHighDpiPrintDimensions,
   buildIsoGeoPdfMetadata,
   injectGeoPdfViewportIntoPdfBytes,
@@ -99,6 +101,7 @@ import {
   resolvePrintRouteSlopeRuns,
   resolvePrintRouteStrokeSpec,
 } from '../utils/pdfVectorPrintRenderer';
+import { calculateWmmGridConvergence } from '../utils/wmmDeclination';
 import {
   TRACK_BASE_CASING_COLOR,
   TRACK_BASE_CASING_OPACITY,
@@ -114,12 +117,32 @@ import {
 } from '../utils/contourTileOverlay';
 import { saveMapToUnifiedCatalog, formatCatalogSizeBytes } from '../utils/mapStorage';
 import { saveCustomMap } from '../data/mapCatalog';
-import { useSettings } from '../services/settingsService';
 import {
-  exportPrintBlobFile,
-  shareNativeExportedFile,
-  shareOrSaveWebBlobFile,
-} from '../services/fileExportService';
+  computePrintLayoutSpecMm,
+  getPaperDimensionsMm,
+  normalizePrintPaperSize,
+} from '../utils/printLayoutSpec';
+import {
+  buildUnifiedFooterLegendData,
+  drawUnifiedPrintFooterToCanvas,
+  formatPrintLegendDateIso,
+} from '../utils/printFooterShared';
+import {
+  saveExportFile,
+  formatStandardizedExportFilename,
+  formatExportErrorWithMemoryHint,
+  shareSavedExportFile,
+  isSaveFilePickerSupported,
+  saveBlobWithFilePicker,
+} from '../utils/exportStorage';
+import {
+  isPrintPaperSizeAllowed,
+  isProActiveSync,
+  openLicenseSettingsPanel,
+} from '../services/licenseService';
+import { ProUpgradeModal } from './LicenseModal';
+import { useSettings } from '../services/settingsService';
+import { renderPdfBlobPreviewToCanvas } from '../utils/geoPdfRenderer';
 
 export interface ModalPreviewLayer {
   id: string;
@@ -194,7 +217,7 @@ interface MapCropPrintModalProps {
   onCatalogUpdated?: (message?: string) => void;
 }
 
-export type PrintCoordDisplayMode = 'UTM' | 'GEO' | 'BOTH' | 'NONE';
+export type PrintCoordDisplayMode = 'UTM' | 'GEO' | 'GEO_DD' | 'BOTH' | 'NONE';
 export type PrintFontFamilyMode = 'tactical_sans' | 'technical_mono' | 'classic_serif';
 export type PrintFontSizePreset = 'standard' | 'large' | 'extra_clear';
 export type PrintMapSourceMode = 'raster_only' | 'raster_overlay_opentopo' | 'opentopo_only';
@@ -401,9 +424,20 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
 }) => {
   const { t } = useSettings();
   // Core Print Settings
-  const [paperSize, setPaperSize] = useState<PrintPaperSize>(
-    () => printBoxSyncState?.paperSize || 'A4'
-  );
+  const [paperSize, setPaperSize] = useState<PrintPaperSize>(() => {
+    const requested = normalizePrintPaperSize(printBoxSyncState?.paperSize);
+    return isPrintPaperSizeAllowed(requested, isProActiveSync()) ? requested : 'A4';
+  });
+  const [isPrintPaperProModalOpen, setIsPrintPaperProModalOpen] = useState<boolean>(false);
+  const handleSelectPaperSize = useCallback((nextSize: PrintPaperSize) => {
+    const normalized = normalizePrintPaperSize(nextSize);
+    if (!isPrintPaperSizeAllowed(normalized, isProActiveSync())) {
+      setPaperSize('A4');
+      setIsPrintPaperProModalOpen(true);
+      return;
+    }
+    setPaperSize(normalized);
+  }, []);
   const [scaleRatio, setScaleRatio] = useState<number>(
     () => normalizeFixedTacticalPrintScale(printBoxSyncState?.scaleRatio)
   );
@@ -415,7 +449,27 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
   const [snapTo1km, setSnapTo1km] = useState<boolean>(false);
   // High-Resolution Print & Export DPI (75, 150 default on Mobile/APK, 200, 300 DPI for Desktop/6GB+ RAM)
   const [printDpi, setPrintDpi] = useState<number>(150);
-  const [autoSaveToCatalog, setAutoSaveToCatalog] = useState<boolean>(true);
+  const PRINT_AUTOSAVE_STORAGE_KEY = 'landnav_print_autosave_catalog_v1';
+  const [autoSaveToCatalog, setAutoSaveToCatalog] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || !window.localStorage) return true;
+    try {
+      const saved = window.localStorage.getItem(PRINT_AUTOSAVE_STORAGE_KEY);
+      if (saved === null) return true;
+      return saved !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const handleToggleAutoSaveToCatalog = useCallback((checked: boolean) => {
+    setAutoSaveToCatalog(checked);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(PRINT_AUTOSAVE_STORAGE_KEY, checked ? 'true' : 'false');
+      }
+    } catch {
+      // ignore localStorage quota errors
+    }
+  }, []);
   // Enhance for Paper Print (default ON: subtle ~1.10 contrast boost + mild 3x3 unsharp mask on stitched basemap)
   const [enhanceForPaperPrint, setEnhanceForPaperPrint] = useState<boolean>(true);
 
@@ -524,13 +578,14 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
       onUpdateLayers?.((prev) => ({
         ...prev,
         showNeatlineGrid: mode === 'UTM' || mode === 'BOTH',
-        showGraticule: mode === 'GEO' || mode === 'BOTH',
+        showGraticule: mode === 'GEO' || mode === 'GEO_DD' || mode === 'BOTH',
       }));
     },
     [onUpdateLayers]
   );
   const showUtmGrid = coordDisplayMode === 'UTM' || coordDisplayMode === 'BOTH';
-  const showDmsGraticule = coordDisplayMode === 'GEO' || coordDisplayMode === 'BOTH';
+  const showDmsGraticule =
+    coordDisplayMode === 'GEO' || coordDisplayMode === 'GEO_DD' || coordDisplayMode === 'BOTH';
 
   // Marginalia / Layout Info & Automatic Grid Convergence Toggle
   const [mapTitle, setMapTitle] = useState<string>(
@@ -946,47 +1001,143 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
     startOverviewPan: { x: number; y: number };
   } | null>(null);
 
-  const [isExporting, setIsExporting] = useState<boolean>(false);
-  const [exportMessage, setExportMessage] = useState<string | null>(null);
-  const [lastNativeExportInfo, setLastNativeExportInfo] = useState<{
-    filename: string;
-    uri: string;
-  } | null>(null);
-  const [lastWebExportInfo, setLastWebExportInfo] = useState<{
+  interface SavedExportBannerInfo {
     filename: string;
     blobUrl: string;
     blob: Blob;
     mimeType: string;
-    kind: 'GeoPDF' | 'PNG';
+    kind: 'GeoPDF' | 'PNG' | 'JPG';
     sizeLabel: string;
-  } | null>(null);
+    folderPath: string;
+    fullDisplayPath: string;
+    nativeUri?: string;
+    catalogWarning?: string;
+  }
 
-  const clearLastWebExportInfo = useCallback(() => {
-    setLastWebExportInfo((prev) => {
-      if (prev?.blobUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-        try {
-          URL.revokeObjectURL(prev.blobUrl);
-        } catch {
-          // ignore
+  interface ExportErrorBannerInfo {
+    kind: 'GeoPDF' | 'PNG' | 'JPG';
+    message: string;
+  }
+
+  const [isExporting, setIsExporting] = useState<boolean>(false);
+  const exportInFlightRef = useRef<boolean>(false);
+  const [exportMessage, setExportMessage] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<ExportErrorBannerInfo | null>(null);
+  const [savedExportInfo, setSavedExportInfo] = useState<SavedExportBannerInfo | null>(null);
+  const [viewerExportInfo, setViewerExportInfo] = useState<SavedExportBannerInfo | null>(null);
+  const [viewerLoading, setViewerLoading] = useState<boolean>(false);
+  const [viewerError, setViewerError] = useState<string | null>(null);
+  const viewerPdfCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const viewerExportUrlRef = useRef<string | null>(null);
+  viewerExportUrlRef.current = viewerExportInfo?.blobUrl || null;
+  const saveFilePickerAvailable = useMemo(() => isSaveFilePickerSupported(), []);
+
+  const revokeBlobUrlSafelyLocal = useCallback((url?: string | null, delayMs: number = 0) => {
+    if (!url || typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
+    const doRevoke = () => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    };
+    if (delayMs > 0 && typeof window !== 'undefined') {
+      window.setTimeout(doRevoke, delayMs);
+    } else {
+      doRevoke();
+    }
+  }, []);
+
+  const clearSavedExportInfo = useCallback(
+    (deferRevokeMs: number = 0) => {
+      setSavedExportInfo((prev) => {
+        if (prev?.blobUrl && prev.blobUrl !== viewerExportUrlRef.current) {
+          revokeBlobUrlSafelyLocal(prev.blobUrl, deferRevokeMs);
         }
+        return null;
+      });
+    },
+    [revokeBlobUrlSafelyLocal]
+  );
+
+  const closeViewerModal = useCallback(() => {
+    setViewerExportInfo((prev) => {
+      if (prev?.blobUrl && prev.blobUrl !== savedExportInfo?.blobUrl) {
+        revokeBlobUrlSafelyLocal(prev.blobUrl, 1000);
       }
       return null;
     });
-  }, []);
+    setViewerError(null);
+    setViewerLoading(false);
+  }, [revokeBlobUrlSafelyLocal, savedExportInfo?.blobUrl]);
 
   useEffect(() => {
     if (!isOpen) {
-      clearLastWebExportInfo();
+      setViewerExportInfo((prev) => {
+        revokeBlobUrlSafelyLocal(prev?.blobUrl, 5000);
+        return null;
+      });
+      setSavedExportInfo((prev) => {
+        revokeBlobUrlSafelyLocal(prev?.blobUrl, 5000);
+        return null;
+      });
+      exportInFlightRef.current = false;
+      setIsExporting(false);
       setExportMessage(null);
-      setLastNativeExportInfo(null);
+      setExportError(null);
+      setViewerError(null);
+      setViewerLoading(false);
     }
-  }, [isOpen, clearLastWebExportInfo]);
+  }, [isOpen, revokeBlobUrlSafelyLocal]);
+
+  useEffect(() => {
+    if (!viewerExportInfo || viewerExportInfo.kind !== 'GeoPDF') {
+      setViewerLoading(false);
+      setViewerError(null);
+      return;
+    }
+    let cancelled = false;
+    setViewerLoading(true);
+    setViewerError(null);
+
+    const renderFrame = window.requestAnimationFrame(() => {
+      const targetCanvas = viewerPdfCanvasRef.current;
+      if (!targetCanvas) {
+        if (!cancelled) {
+          setViewerLoading(false);
+          setViewerError('Kanvas pratinjau GeoPDF belum siap.');
+        }
+        return;
+      }
+      void renderPdfBlobPreviewToCanvas(viewerExportInfo.blob, targetCanvas, 1100)
+        .then(() => {
+          if (!cancelled) {
+            setViewerLoading(false);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setViewerLoading(false);
+            setViewerError('Pratinjau visual GeoPDF tidak tersedia di perangkat ini. Gunakan tombol Bagikan untuk membuka di pembaca PDF.');
+          }
+        });
+    });
+
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(renderFrame);
+    };
+  }, [viewerExportInfo]);
 
   useEffect(() => {
     return () => {
-      clearLastWebExportInfo();
+      revokeBlobUrlSafelyLocal(viewerExportUrlRef.current);
+      setSavedExportInfo((prev) => {
+        revokeBlobUrlSafelyLocal(prev?.blobUrl);
+        return null;
+      });
     };
-  }, [clearLastWebExportInfo]);
+  }, [revokeBlobUrlSafelyLocal]);
 
   // Loaded full map image & LandNav header logo
   const [mapImage, setMapImage] = useState<HTMLImageElement | null>(null);
@@ -1064,6 +1215,37 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
   const mapZone = syncedUtmZone || rasterCalibration.zone || 49;
   const isSouthHemi = (syncedHemisphere || rasterCalibration.hemisphere || 'S') === 'S';
 
+  // Center & Corner Geographic coordinates for live readout, WMM-2025 declination, and print collar
+  const centerLatLon = useMemo(
+    () =>
+      utmToLatLon(
+        coverage.centerUtm[0],
+        coverage.centerUtm[1],
+        mapZone,
+        isSouthHemi,
+        datum
+      ),
+    [coverage.centerUtm, mapZone, isSouthHemi, datum]
+  );
+
+  // Automatic WMM-2025 Declination (δ), Geodetic Grid Convergence (γ) & Grid-Magnetic (G-M) Angle at Print Area Center
+  const gridConvergenceInfo = useMemo(
+    () =>
+      calculateWmmGridConvergence({
+        lat: centerLatLon.lat,
+        lon: centerLatLon.lon,
+        overrideUtmZone: mapZone,
+        altitudeKm: 0,
+        fallbackDeclinationDeg: rasterCalibration.magneticDeclinationDeg ?? 0.7833,
+      }).gridConvergence,
+    [
+      centerLatLon.lat,
+      centerLatLon.lon,
+      mapZone,
+      rasterCalibration.magneticDeclinationDeg,
+    ]
+  );
+
   // Dynamic Overview Calibration for Layar Kiri (Wilayah / Area Print):
   // Uses rasterCalibration when a raster map is active and cropCenterUtm is near the raster sheet;
   // otherwise builds a dynamic UTM calibration centered on coverage.centerUtm (1.45x of print coverage)
@@ -1105,7 +1287,7 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
       scaleRatio,
       zone: mapZone,
       hemisphere: isSouthHemi ? 'S' : 'N',
-      magneticDeclinationDeg: rasterCalibration.magneticDeclinationDeg ?? 0.7833,
+      magneticDeclinationDeg: gridConvergenceInfo.magneticDeclinationDeg,
     };
   }, [
     rasterCalibration,
@@ -1117,20 +1299,8 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
     scaleRatio,
     mapZone,
     isSouthHemi,
+    gridConvergenceInfo.magneticDeclinationDeg,
   ]);
-
-  // Center & Corner Geographic coordinates for live readout and print collar
-  const centerLatLon = useMemo(
-    () =>
-      utmToLatLon(
-        coverage.centerUtm[0],
-        coverage.centerUtm[1],
-        mapZone,
-        isSouthHemi,
-        datum
-      ),
-    [coverage.centerUtm, mapZone, isSouthHemi, datum]
-  );
   const ulLatLon = useMemo(
     () =>
       utmToLatLon(
@@ -1193,23 +1363,6 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
       coordDisplayMode,
       activeCanvasProjectionMode,
       activeCanvasGeoBounds.corners,
-    ]
-  );
-
-  // Automatic Geodetic Grid Convergence (γ) & Grid-Magnetic (G-M) Angle at the Print Area Center
-  const gridConvergenceInfo = useMemo(
-    () =>
-      calculateGridConvergence(
-        centerLatLon.lat,
-        centerLatLon.lon,
-        mapZone,
-        rasterCalibration.magneticDeclinationDeg ?? 0.7833
-      ),
-    [
-      centerLatLon.lat,
-      centerLatLon.lon,
-      mapZone,
-      rasterCalibration.magneticDeclinationDeg,
     ]
   );
 
@@ -1696,7 +1849,10 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
         ctx.stroke();
 
         if (canvasX > cropX + 34 && canvasX < cropX + cropW - 34) {
-          const labelText = formatArcSecDms(lonSec, false);
+          const labelText =
+            coordDisplayMode === 'GEO_DD'
+              ? `${(lonSec / 3600).toFixed(4)}°`
+              : formatArcSecDms(lonSec, false);
           ctx.font = `bold 9.5px ${fontMonoStack}`;
           const tw = ctx.measureText(labelText).width;
           const labelY = cropY + cropH - (lonIdx % 2 === 0 ? 17 : 33);
@@ -1725,7 +1881,10 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
         ctx.stroke();
 
         if (canvasY > cropY + 42 && canvasY < cropY + cropH - 36) {
-          const labelText = formatArcSecDms(latSec, true);
+          const labelText =
+            coordDisplayMode === 'GEO_DD'
+              ? `${(latSec / 3600).toFixed(4)}°`
+              : formatArcSecDms(latSec, true);
           ctx.font = `bold 9.5px ${fontMonoStack}`;
           const tw = ctx.measureText(labelText).width;
           const labelX = cropX + cropW - tw - 12;
@@ -1929,12 +2088,11 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    // Base logical A4/A3 layout units (A4: 1754x1240, A3: 2480x1754)
-    // On-screen interactive preview uses 1x logical scale for instant 60fps responsiveness;
-    // High-DPI exports apply safeMultiplier to proportionally supersample container dimensions for Zoom 15+ forcing.
-    const isLand = orientation === 'landscape';
-    const canvasW = printDims.baseWidthPx;
-    const canvasH = printDims.baseHeightPx;
+    // Single physical-millimeter layout geometry shared across ALL paper sizes (A4, A3, F4, Letter) & DPIs
+    const layoutSpec = computePrintLayoutSpecMm(paperSize, orientation);
+    const isLand = layoutSpec.orientation === 'landscape';
+    const canvasW = layoutSpec.logicalWidthPx;
+    const canvasH = layoutSpec.logicalHeightPx;
     const safeMultiplier = vectorMultiplier > 0 ? vectorMultiplier : 1.0;
     const hasExplicitTargetSize = Boolean(
       targetCanvas && forHighDpiExport && targetCanvas.width > 0 && targetCanvas.height > 0
@@ -1959,6 +2117,9 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
     ctx.scale(activeScaleX, activeScaleY);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
+
+    const sxSpec = (mm: number) => mm * layoutSpec.logicalPxPerMmX;
+    const sySpec = (mm: number) => mm * layoutSpec.logicalPxPerMmY;
 
     // Helper for crisp, high-legibility font sizing with white stroke halo
     const fp = (sizePx: number, weight: string = 'bold', mono: boolean = false) =>
@@ -1985,31 +2146,31 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
       ctx.restore();
     };
 
-    // 1. Fill A4 paper sheet background
+    // 1. Fill paper sheet background
     ctx.fillStyle = '#f8fafc';
     ctx.fillRect(0, 0, canvasW, canvasH);
 
-    // Outer page margin & collar space for Northing/Easting and Lat/Long labels
-    const outerMarginPx = 38;
-    const collarSizePx = 36; // Dedicated neatline collar for coordinate labels on all 4 sides
+    // Outer page margin & collar derived strictly from physical mm layout spec
+    const outerMarginPx = sxSpec(layoutSpec.outerMarginMm);
+    const collarSizePx = sxSpec(layoutSpec.collarMm);
 
-    // Top Header / Title Block (Minimalist: LandNav Logo + Title/Subtitle on left, Sheet Number on right; fixed 62px height)
-    const headerHeight = 62;
-    const headerW = canvasW - 2 * outerMarginPx;
+    // Top Header / Title Block (derived from layoutSpec.headerRectMm & logoRectMm)
+    const headerX = sxSpec(layoutSpec.headerRectMm.xMm);
+    const headerY = sySpec(layoutSpec.headerRectMm.yMm);
+    const headerW = sxSpec(layoutSpec.headerRectMm.wMm);
+    const headerHeight = sySpec(layoutSpec.headerRectMm.hMm);
     ctx.fillStyle = '#0f172a';
-    ctx.fillRect(outerMarginPx, outerMarginPx, headerW, headerHeight);
+    ctx.fillRect(headerX, headerY, headerW, headerHeight);
 
     const displayTitle =
       mapTitle.trim() || `PETA TOPOGRAFI ${activeMap.title.toUpperCase()}`;
     const displaySubtitle =
-      mapSubtitle.trim() ||
-      `LEMBAR PETA CETAK ${paperSize}`;
+      mapSubtitle.trim() || `LEMBAR PETA CETAK ${paperSize}`;
     const displaySheetNumber = sheetNumber.trim() || 'LEMBAR 5087-IV';
 
-    // Render LandNav.png logo fitted cleanly inside the 62px header bar (54x54px badge)
-    const logoSize = 54;
-    const logoX = outerMarginPx + 6;
-    const logoY = outerMarginPx + 4;
+    const logoX = sxSpec(layoutSpec.logoRectMm.xMm);
+    const logoY = sySpec(layoutSpec.logoRectMm.yMm);
+    const logoSize = sxSpec(layoutSpec.logoRectMm.wMm);
     if (logoImage) {
       ctx.save();
       ctx.fillStyle = '#ffffff';
@@ -2023,45 +2184,42 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
       ctx.drawImage(logoImage, logoX + 1, logoY + 1, logoSize - 2, logoSize - 2);
       ctx.restore();
 
-      // Subtle vertical separator between logo and title text
       ctx.strokeStyle = '#334155';
       ctx.lineWidth = 1.2;
       ctx.beginPath();
-      ctx.moveTo(logoX + logoSize + 8, outerMarginPx + 10);
-      ctx.lineTo(logoX + logoSize + 8, outerMarginPx + headerHeight - 10);
+      ctx.moveTo(logoX + logoSize + 8, headerY + 10);
+      ctx.lineTo(logoX + logoSize + 8, headerY + headerHeight - 10);
       ctx.stroke();
     }
 
-    const titleStartX = logoImage ? logoX + logoSize + 18 : outerMarginPx + 16;
+    const titleStartX = logoImage ? logoX + logoSize + 18 : headerX + 16;
     const rightColReserve = isLand ? 235 : 195;
-    const maxHeaderLeftW = headerW - (titleStartX - outerMarginPx) - rightColReserve;
+    const maxHeaderLeftW = headerW - (titleStartX - headerX) - rightColReserve;
 
     ctx.fillStyle = '#ffffff';
     ctx.font = fp(isLand ? 20.5 : 17.5, 'bold', false);
-    ctx.fillText(displayTitle, titleStartX, outerMarginPx + 27, maxHeaderLeftW);
+    ctx.fillText(displayTitle, titleStartX, headerY + 27, maxHeaderLeftW);
 
     ctx.fillStyle = '#cbd5e1';
     ctx.font = fp(isLand ? 12 : 11, 'bold', false);
-    ctx.fillText(displaySubtitle, titleStartX, outerMarginPx + 47, maxHeaderLeftW);
+    ctx.fillText(displaySubtitle, titleStartX, headerY + 47, maxHeaderLeftW);
 
     ctx.fillStyle = '#fbbf24';
     ctx.font = fp(isLand ? 14.5 : 13, 'bold', true);
     ctx.textAlign = 'right';
     ctx.fillText(
       displaySheetNumber,
-      canvasW - outerMarginPx - 16,
-      outerMarginPx + 36,
+      headerX + headerW - 16,
+      headerY + 36,
       rightColReserve - 20
     );
     ctx.textAlign = 'left';
 
     // Map Body Frame (Inside the Coordinate Collar)
-    const footerHeight = isLand ? 168 : 178;
-    const mapLeft = outerMarginPx + collarSizePx;
-    const mapTop = outerMarginPx + headerHeight + 6 + collarSizePx;
-    const mapWidth = canvasW - 2 * (outerMarginPx + collarSizePx);
-    const mapHeight =
-      canvasH - mapTop - outerMarginPx - footerHeight - collarSizePx;
+    const mapLeft = sxSpec(layoutSpec.mapRectMm.xMm);
+    const mapTop = sySpec(layoutSpec.mapRectMm.yMm);
+    const mapWidth = sxSpec(layoutSpec.mapRectMm.wMm);
+    const mapHeight = sySpec(layoutSpec.mapRectMm.hMm);
 
     // White collar background band around map
     ctx.fillStyle = '#ffffff';
@@ -2990,11 +3148,14 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
       ctx.font = fp(9.2, 'bold', false);
       const wmText = openTopoAttribution.watermarkText;
       const measuredW = ctx.measureText(wmText).width;
-      const maxTextW = Math.min(mapWidth - 20, measuredW);
+      const cornerReserve = coordDisplayMode === 'NONE' ? 5 : 112;
+      const leftCornerReserve = coordDisplayMode === 'NONE' ? 10 : 112;
+      const maxBadgeW = Math.max(80, mapWidth - cornerReserve - leftCornerReserve);
       const padX = 7;
+      const maxTextW = Math.min(Math.max(40, maxBadgeW - padX * 2), measuredW);
       const badgeH = 16;
       const badgeW = maxTextW + padX * 2;
-      const badgeX = mapLeft + mapWidth - badgeW - 5;
+      const badgeX = mapLeft + mapWidth - badgeW - cornerReserve;
       const badgeY = mapTop + mapHeight - badgeH - 4;
 
       // Translucent cartographic strip (72% opacity) so underlying contours remain visible
@@ -3117,7 +3278,7 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
       ctx.textAlign = 'left';
     }
 
-    // 4B. Render Geographic (Lat / Long DMS) Labels in the Collar (Top, Bottom, Left, Right)
+    // 4B. Render Geographic (Lat / Long DMS or Decimal DD) Labels in the Collar (Top, Bottom, Left, Right)
     if (showDmsGraticule) {
       ctx.strokeStyle = '#0284c7';
       ctx.lineWidth = 1.8;
@@ -3126,7 +3287,10 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
       ctx.textAlign = 'center';
       ctx.font = fp(12, 'bold', true);
       for (const item of geoLinesLon) {
-        const dmsLabel = formatArcSecDms(item.value, false);
+        const dmsLabel =
+          coordDisplayMode === 'GEO_DD'
+            ? `${(item.value / 3600).toFixed(4)}°`
+            : formatArcSecDms(item.value, false);
         if (item.topEdgeNormX !== null) {
           const lineX = mapLeft + item.topEdgeNormX * mapWidth;
           if (lineX >= mapLeft + 15 && lineX <= mapLeft + mapWidth - 15) {
@@ -3155,7 +3319,10 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
 
       // Latitude labels along Left & Right Collar
       for (const item of geoLinesLat) {
-        const dmsLabel = formatArcSecDms(item.value, true);
+        const dmsLabel =
+          coordDisplayMode === 'GEO_DD'
+            ? `${(item.value / 3600).toFixed(4)}°`
+            : formatArcSecDms(item.value, true);
         if (item.leftEdgeNormY !== null) {
           const lineY = mapTop + item.leftEdgeNormY * mapHeight;
           if (lineY >= mapTop + 28 && lineY <= mapTop + mapHeight - 28) {
@@ -3265,7 +3432,7 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
       ctx.textBaseline = 'alphabetic';
 
       const getLineColor = (idx: number) => {
-        if (coordDisplayMode === 'GEO') return '#082f49';
+        if (coordDisplayMode === 'GEO' || coordDisplayMode === 'GEO_DD') return '#082f49';
         if (coordDisplayMode === 'UTM') return '#022c22';
         return idx === 0 ? '#022c22' : '#082f49';
       };
@@ -3371,525 +3538,45 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
     }
 
     // ==========================================================================
-    // 5. MINIMALIST 3-BOX CARTOGRAPHIC FOOTER (IDENTICAL LAYOUT ON A4 & A3)
+    // 5. UNIFIED 3-BOX CARTOGRAPHIC FOOTER (100% IDENTICAL ACROSS A4, A3, F4, LETTER & ALL DPIs)
     // ==========================================================================
-    const footerTop = mapTop + mapHeight + collarSizePx + 8;
-    const totalFooterW = canvasW - 2 * outerMarginPx;
-    const boxH = footerHeight - 6;
-    const gap = isLand ? 10 : 8;
-    const footerWidthScale = totalFooterW / (isLand ? 1678 : 1164);
+    const unifiedLegend = buildUnifiedFooterLegendData({
+      scaleRatio,
+      coordDisplayMode,
+      datum,
+      datumName: datumInfo.name,
+      mapZone,
+      isSouthHemi,
+      centerUtm: coverage.centerUtm,
+      centerLatLon,
+      magneticDeclinationDeg: gridConvergenceInfo.magneticDeclinationDeg,
+      convergenceAbsDeg: gridConvergenceInfo.convergenceAbsDeg,
+      convergenceDirection: gridConvergenceInfo.direction,
+      gmAngleDeg: gridConvergenceInfo.gmAngleDeg,
+      gmAngleAbsDeg: gridConvergenceInfo.gmAngleAbsDeg,
+      useOpenTopoForPrint,
+      printMapSourceMode,
+      effectiveOnlineProvider,
+      showRasterForPrint,
+    });
+
+    drawUnifiedPrintFooterToCanvas({
+      ctx,
+      spec: layoutSpec,
+      legend: unifiedLegend,
+      scaleRatio,
+      groundWidthMeters: coverage.groundWidthMeters,
+      mapWidthPx: mapWidth,
+      showBarScale,
+      showNorthArrow,
+      convergenceDirection: gridConvergenceInfo.direction,
+      magneticDeclinationDeg: gridConvergenceInfo.magneticDeclinationDeg,
+      fontScaleMul,
+      fontPrimaryStack,
+      fontMonoStack,
+      drawHaloText,
+    });
 
-    // Controlled font scale inside the fixed-size footer boxes so text never clips in Portrait
-    const boxScaleMul = isLand ? Math.min(fontScaleMul, 1.08) : Math.min(fontScaleMul, 1.0);
-    const fpBox = (sizePx: number, weight: string = 'bold', mono: boolean = false) =>
-      `${weight} ${Number((sizePx * boxScaleMul).toFixed(1))}px ${
-        mono ? fontMonoStack : fontPrimaryStack
-      }`;
-
-    // 3 strictly separated minimalist boxes across the bottom of the A4 / A3 sheet:
-    // Box 1 (Left): Skala Angka, Perbandingan 1 cm, & Skala Batang ONLY
-    // Box 2 (Center): Diagram Utara, Deklinasi, Grid Convergence, GMA & Contoh Penggunaan (DMS ONLY)
-    // Box 3 (Right): Sistem Koordinat, Datum, & Pusat Lembar Peta ONLY
-    const box1W = Math.round((isLand ? 356 : 280) * footerWidthScale);
-    const box2W = Math.round((isLand ? 886 : 588) * footerWidthScale);
-    const box3W = totalFooterW - box1W - box2W - 2 * gap;
-
-    const box1X = outerMarginPx;
-    const box2X = box1X + box1W + gap;
-    const box3X = box2X + box2W + gap;
-
-    // --------------------------------------------------------------------------
-    // BOX 1 (LEFT): SKALA ANGKA, PERBANDINGAN 1 CM & SKALA BATANG (MINIMALIS)
-    // --------------------------------------------------------------------------
-    if (showBarScale) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(box1X, footerTop, box1W, boxH);
-      ctx.clip();
-
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(box1X, footerTop, box1W, boxH);
-      ctx.strokeStyle = '#475569';
-      ctx.lineWidth = 1.6;
-      ctx.strokeRect(box1X, footerTop, box1W, boxH);
-
-      // Box 1 Header Bar
-      ctx.fillStyle = '#0f172a';
-      ctx.fillRect(box1X, footerTop, box1W, 24);
-      ctx.fillStyle = '#ffffff';
-      ctx.font = fpBox(12, 'bold', false);
-      ctx.fillText(`SKALA PETA`, box1X + 12, footerTop + 16, box1W - 24);
-
-      const box1ContentW = box1W - 24;
-
-      // 1. Skala Angka
-      ctx.fillStyle = '#0f172a';
-      ctx.font = fpBox(isLand ? 19.5 : 17.5, 'bold', false);
-      ctx.fillText(
-        `SKALA 1:${scaleRatio.toLocaleString('id-ID')}`,
-        box1X + 12,
-        footerTop + 56,
-        box1ContentW
-      );
-
-      // 2. Perbandingan 1 cm di Peta
-      const cmToMeters = Math.round(scaleRatio / 100);
-      const kmToCm = (100000 / scaleRatio).toFixed(1).replace(/\.0$/, '');
-      ctx.font = fpBox(isLand ? 12.5 : 11.5, 'bold', false);
-      ctx.fillStyle = '#1e293b';
-      ctx.fillText(
-        `1 cm = ${cmToMeters.toLocaleString('id-ID')} m (1 km = ${kmToCm} cm)`,
-        box1X + 12,
-        footerTop + 82,
-        box1ContentW
-      );
-
-      // 3. Skala Batang (Graphic Bar Scale)
-      const barStartY = footerTop + 124;
-      const barStartX = box1X + 16;
-      const metersPerPxCanvas = coverage.groundWidthMeters / mapWidth;
-
-      // 1 cm on paper = (scaleRatio / 100) meters -> 4 cm total bar length
-      const stepUnit = Math.round(scaleRatio / 100);
-      const barSteps = [stepUnit, stepUnit, stepUnit * 2];
-      let currentX = barStartX;
-      let currentDist = 0;
-
-      ctx.fillStyle = '#0f172a';
-      ctx.font = fpBox(11, 'bold', true);
-      ctx.textAlign = 'center';
-      ctx.fillText('0', currentX, barStartY - 7);
-
-      for (let i = 0; i < barSteps.length; i++) {
-        const stepMeters = barSteps[i];
-        const stepPx = stepMeters / metersPerPxCanvas;
-        currentDist += stepMeters;
-
-        // Alternating black & white topographic bar scale
-        ctx.fillStyle = i % 2 === 0 ? '#0f172a' : '#ffffff';
-        ctx.strokeStyle = '#0f172a';
-        ctx.lineWidth = 1.6;
-        ctx.fillRect(currentX, barStartY, stepPx, 11);
-        ctx.strokeRect(currentX, barStartY, stepPx, 11);
-
-        // Tick mark
-        ctx.beginPath();
-        ctx.moveTo(currentX + stepPx, barStartY - 4);
-        ctx.lineTo(currentX + stepPx, barStartY + 11);
-        ctx.stroke();
-
-        currentX += stepPx;
-        const distLabel =
-          currentDist >= 1000
-            ? `${(currentDist / 1000).toFixed(currentDist % 1000 === 0 ? 0 : 1)} km`
-            : `${currentDist} m`;
-        ctx.fillStyle = '#0f172a';
-        ctx.fillText(distLabel, currentX, barStartY - 7);
-      }
-
-      ctx.textAlign = 'left';
-      ctx.restore();
-    }
-
-    // --------------------------------------------------------------------------
-    // BOX 2 (CENTER): DIAGRAM UTARA, DEKLINASI, GRID CONVERGENCE & GMA (DMS ONLY)
-    // --------------------------------------------------------------------------
-    if (showNorthArrow) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(box2X, footerTop, box2W, boxH);
-      ctx.clip();
-
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(box2X, footerTop, box2W, boxH);
-      ctx.strokeStyle = '#475569';
-      ctx.lineWidth = 1.6;
-      ctx.strokeRect(box2X, footerTop, box2W, boxH);
-
-      // Box 2 Header Bar
-      ctx.fillStyle = '#0f172a';
-      ctx.fillRect(box2X, footerTop, box2W, 24);
-      ctx.fillStyle = '#ffffff';
-      ctx.font = fpBox(12, 'bold', false);
-      ctx.fillText(
-        `DIAGRAM UTARA, DEKLINASI, GRID CONVERGENCE & GMA`,
-        box2X + 10,
-        footerTop + 16,
-        box2W - 20
-      );
-
-      // Pure DMS helper values (NO mils, NO decimal degrees)
-      const formatSecToDms = (totalSec: number) => {
-        const abs = Math.max(0, Math.round(Math.abs(totalSec)));
-        const d = Math.floor(abs / 3600);
-        const m = Math.floor((abs % 3600) / 60);
-        const s = abs % 60;
-        return `${d}° ${String(m).padStart(2, '0')}' ${String(s).padStart(2, '0')}"`;
-      };
-
-      const declDirLabel =
-        gridConvergenceInfo.magneticDeclinationDeg >= 0 ? 'Timur (E)' : 'Barat (W)';
-      const convDirLabel =
-        gridConvergenceInfo.direction === 'W' ? 'Barat (W)' : 'Timur (E)';
-      const gmaDirLabel =
-        gridConvergenceInfo.gmAngleDeg >= 0 ? 'Timur (E)' : 'Barat (W)';
-
-      const declDmsPure = `${formatAngleDms(
-        Math.abs(gridConvergenceInfo.magneticDeclinationDeg),
-        0
-      )} ${declDirLabel}`;
-      const convDmsPure = `${formatAngleDms(
-        gridConvergenceInfo.convergenceAbsDeg,
-        0
-      )} ${convDirLabel}`;
-      const gmaDmsOnly = formatAngleDms(gridConvergenceInfo.gmAngleAbsDeg, 0);
-      const gmaDmsPure = `${gmaDmsOnly} ${gmaDirLabel}`;
-
-      const gmaTotalSec = Math.round(gridConvergenceInfo.gmAngleAbsDeg * 3600);
-      const signedGmaSec = gridConvergenceInfo.gmAngleDeg >= 0 ? gmaTotalSec : -gmaTotalSec;
-      const sampleGridSec = 70 * 3600; // 70° 00' 00"
-      const sampleMagSec = sampleGridSec - signedGmaSec; // e.g. 69° 00' 14"
-      const sampleGridDms = formatSecToDms(sampleGridSec);
-      const sampleMagDms = formatSecToDms(sampleMagSec);
-
-      // Left Sub-Card inside Box 2: Clean Visual Vector Diagram (GN, TN, MN, Tgt)
-      const diagX = box2X + 6;
-      const diagY = footerTop + 28;
-      const diagW = isLand ? 210 : 144;
-      const diagH = boxH - 34;
-
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(diagX, diagY, diagW, diagH);
-      ctx.strokeStyle = '#94a3b8';
-      ctx.lineWidth = 1.2;
-      ctx.strokeRect(diagX, diagY, diagW, diagH);
-
-      // Diagram Mini Title
-      ctx.fillStyle = '#0f172a';
-      ctx.font = fpBox(9.2, 'bold', false);
-      ctx.textAlign = 'center';
-      ctx.fillText(`DIAGRAM UTARA`, diagX + diagW / 2, diagY + 12, diagW - 8);
-
-      // Common Vertex V at bottom-center-left of the diagram
-      const vx = diagX + Math.round(diagW * 0.45);
-      const vy = diagY + diagH - 12;
-
-      const gnSign = gridConvergenceInfo.direction === 'W' ? -1 : 1;
-      const mnSign = gridConvergenceInfo.magneticDeclinationDeg >= 0 ? 1 : -1;
-      const gnAngle = gnSign * 0.18;
-      const mnAngle = mnSign * 0.20;
-      const tgtAngle = (70 * Math.PI) / 180;
-
-      const tnLen = diagH - 38;
-      const gnLen = tnLen - 6;
-      const mnLen = tnLen - 14;
-      const tgtLen = tnLen - 12;
-
-      const polarPt = (angRad: number, r: number): [number, number] => [
-        vx + Math.sin(angRad) * r,
-        vy - Math.cos(angRad) * r,
-      ];
-
-      // 1. Red Arc (GN -> Tgt) & Blue Arc (MN -> Tgt)
-      const rRedArc = 26;
-      ctx.strokeStyle = '#dc2626';
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      ctx.arc(vx, vy, rRedArc, -Math.PI / 2 + gnAngle, -Math.PI / 2 + tgtAngle);
-      ctx.stroke();
-
-      const rBlueArc = 15;
-      ctx.strokeStyle = '#2563eb';
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      ctx.arc(vx, vy, rBlueArc, -Math.PI / 2 + mnAngle, -Math.PI / 2 + tgtAngle);
-      ctx.stroke();
-
-      // 2. Green GMA Arc (GN <-> MN)
-      const rGmaArc = 36;
-      const minNorthAng = Math.min(gnAngle, mnAngle);
-      const maxNorthAng = Math.max(gnAngle, mnAngle);
-      ctx.strokeStyle = '#16a34a';
-      ctx.lineWidth = 2.2;
-      ctx.beginPath();
-      ctx.arc(vx, vy, rGmaArc, -Math.PI / 2 + minNorthAng, -Math.PI / 2 + maxNorthAng);
-      ctx.stroke();
-
-      const [gx1, gy1] = polarPt((gnAngle + mnAngle) / 2, rGmaArc);
-      const gx2 = vx - 22;
-      const gy2 = vy - 36;
-      ctx.strokeStyle = '#16a34a';
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.moveTo(gx1, gy1);
-      ctx.lineTo(gx2, gy2);
-      ctx.stroke();
-      ctx.font = fpBox(9.2, 'bold', false);
-      ctx.textAlign = 'right';
-      drawHaloText('GMA', gx2 - 2, gy2 + 3, '#15803d', '#ffffff', 3);
-
-      // 3. Tick & Symbol Callout for Magnetic Declination (δ)
-      const rMnTick = 48;
-      const [mx1, my1] = polarPt(0, rMnTick);
-      const [mx2, my2] = polarPt(mnAngle, rMnTick);
-      ctx.strokeStyle = '#0f172a';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(mx1, my1);
-      ctx.lineTo(mx2, my2);
-      ctx.stroke();
-
-      const dlx2 = vx - 22;
-      const dly2 = vy - 53;
-      ctx.lineWidth = 1.1;
-      ctx.beginPath();
-      ctx.moveTo((mx1 + mx2) / 2, (my1 + my2) / 2);
-      ctx.lineTo(dlx2, dly2);
-      ctx.stroke();
-      drawHaloText('δ', dlx2 - 2, dly2 + 3, '#0f172a', '#ffffff', 3);
-
-      // 4. Tick & Symbol Callout for Grid Convergence (γ)
-      const rGnTick = 60;
-      const [cx1, cy1] = polarPt(gnAngle, rGnTick);
-      const [cx2, cy2] = polarPt(0, rGnTick);
-      ctx.strokeStyle = '#0f172a';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(cx1, cy1);
-      ctx.lineTo(cx2, cy2);
-      ctx.stroke();
-
-      const clx2 = vx - 22;
-      const cly2 = vy - 70;
-      ctx.lineWidth = 1.1;
-      ctx.beginPath();
-      ctx.moveTo((cx1 + cx2) / 2, (cy1 + cy2) / 2);
-      ctx.lineTo(clx2, cly2);
-      ctx.stroke();
-      drawHaloText('γ', clx2 - 2, cly2 + 3, '#0369a1', '#ffffff', 3);
-
-      // 5. Draw the 4 Main Rays: GN (UP), TN (US), MN (UM), Tgt
-      const [gnTipX, gnTipY] = polarPt(gnAngle, gnLen);
-      ctx.strokeStyle = '#0284c7';
-      ctx.lineWidth = 2.2;
-      ctx.beginPath();
-      ctx.moveTo(vx, vy);
-      ctx.lineTo(gnTipX, gnTipY);
-      ctx.stroke();
-      ctx.font = fpBox(9.8, 'bold', false);
-      ctx.textAlign = 'right';
-      drawHaloText('GN', gnTipX - 2, gnTipY - 2, '#0369a1', '#ffffff', 3);
-
-      const [tnTipX, tnTipY] = polarPt(0, tnLen);
-      ctx.strokeStyle = '#0f172a';
-      ctx.lineWidth = 2.2;
-      ctx.beginPath();
-      ctx.moveTo(vx, vy);
-      ctx.lineTo(tnTipX, tnTipY);
-      ctx.stroke();
-      ctx.textAlign = 'center';
-      drawHaloText('TN', tnTipX + 1, tnTipY - 3, '#0f172a', '#ffffff', 3);
-
-      const [mnTipX, mnTipY] = polarPt(mnAngle, mnLen);
-      ctx.strokeStyle = '#0f172a';
-      ctx.lineWidth = 2.2;
-      ctx.beginPath();
-      ctx.moveTo(vx, vy);
-      ctx.lineTo(mnTipX, mnTipY);
-      ctx.stroke();
-      ctx.textAlign = 'left';
-      drawHaloText('MN', mnTipX + 3, mnTipY, '#0f172a', '#ffffff', 3);
-
-      const [tgtTipX, tgtTipY] = polarPt(tgtAngle, tgtLen);
-      ctx.strokeStyle = '#0f172a';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(vx, vy);
-      ctx.lineTo(tgtTipX, tgtTipY);
-      ctx.stroke();
-      ctx.textAlign = 'left';
-      drawHaloText('Tgt', tgtTipX + 3, tgtTipY + 2, '#0f172a', '#ffffff', 3);
-
-      // Right Sub-Panel inside Box 2: Only Deklinasi, Grid Convergence, GMA & Usage Example in DMS ONLY
-      const infoX = diagX + diagW + 10;
-      const infoW = box2W - diagW - 22;
-      const maxInfoTextW = infoW - 12;
-
-      ctx.textAlign = 'left';
-      ctx.font = fpBox(isLand ? 11.5 : 10.5, 'bold', true);
-
-      ctx.fillStyle = '#0f172a';
-      ctx.fillText(
-        `• Deklinasi Magnetik (δ): ${declDmsPure}`,
-        infoX,
-        footerTop + 44,
-        maxInfoTextW
-      );
-
-      ctx.fillStyle = '#0369a1';
-      ctx.fillText(
-        `• Grid Convergence (γ): ${convDmsPure}`,
-        infoX,
-        footerTop + 62,
-        maxInfoTextW
-      );
-
-      ctx.fillStyle = '#064e3b';
-      ctx.fillText(
-        `• Grid Magnetic Angle (GMA): ${gmaDmsPure}`,
-        infoX,
-        footerTop + 80,
-        maxInfoTextW
-      );
-
-      // Minimalist Usage Box (DMS ONLY — zero mils, zero decimal degrees)
-      const guideBoxY = footerTop + 90;
-      const guideBoxH = boxH - 96;
-      ctx.fillStyle = '#f8fafc';
-      ctx.fillRect(infoX, guideBoxY, infoW, guideBoxH);
-      ctx.strokeStyle = '#64748b';
-      ctx.lineWidth = 1.2;
-      ctx.strokeRect(infoX, guideBoxY, infoW, guideBoxH);
-
-      const opC2G = gridConvergenceInfo.gmAngleDeg >= 0 ? '+' : '-';
-      const opG2C = gridConvergenceInfo.gmAngleDeg >= 0 ? '-' : '+';
-
-      ctx.font = fpBox(isLand ? 10.5 : 9.8, 'bold', false);
-      ctx.fillStyle = '#0f172a';
-      ctx.fillText(
-        `CONTOH CARA PENGGUNAAN (SATUAN DMS):`,
-        infoX + 6,
-        guideBoxY + 15,
-        maxInfoTextW
-      );
-
-      ctx.font = fpBox(isLand ? 10.2 : 9.5, 'bold', true);
-      ctx.fillStyle = '#15803d';
-      ctx.fillText(
-        `• Kompas → Peta: Azimut MN ${opC2G} ${gmaDmsOnly} (${sampleMagDms} → ${sampleGridDms})`,
-        infoX + 6,
-        guideBoxY + 34,
-        maxInfoTextW
-      );
-
-      ctx.fillStyle = '#1d4ed8';
-      ctx.fillText(
-        `• Peta → Kompas: Azimut GN ${opG2C} ${gmaDmsOnly} (${sampleGridDms} → ${sampleMagDms})`,
-        infoX + 6,
-        guideBoxY + 52,
-        maxInfoTextW
-      );
-
-      ctx.restore();
-    }
-
-    // --------------------------------------------------------------------------
-    // BOX 3 (RIGHT): SISTEM KOORDINAT, DATUM & PUSAT LEMBAR PETA (MINIMALIS)
-    // --------------------------------------------------------------------------
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(box3X, footerTop, box3W, boxH);
-    ctx.clip();
-
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(box3X, footerTop, box3W, boxH);
-    ctx.strokeStyle = '#475569';
-    ctx.lineWidth = 1.6;
-    ctx.strokeRect(box3X, footerTop, box3W, boxH);
-
-    // Box 3 Header Bar
-    ctx.fillStyle = '#0f172a';
-    ctx.fillRect(box3X, footerTop, box3W, 24);
-    ctx.fillStyle = '#ffffff';
-    ctx.font = fpBox(12, 'bold', false);
-    ctx.fillText(`KOORDINAT & DATUM`, box3X + 10, footerTop + 16, box3W - 20);
-
-    const box3ContentW = box3W - 20;
-    const coordSysValue =
-      coordDisplayMode === 'UTM'
-        ? `UTM Zona ${mapZone}${isSouthHemi ? 'S' : 'N'}`
-        : coordDisplayMode === 'GEO'
-        ? `Geografis (Lat/Long DMS)`
-        : coordDisplayMode === 'BOTH'
-        ? `UTM ${mapZone}${isSouthHemi ? 'S' : 'N'} & Geografis DMS`
-        : `Tanpa Grid Koordinat`;
-
-    // 1. Sistem Koordinat
-    const yRow1 = openTopoAttribution.active ? footerTop + 43 : footerTop + 48;
-    const yRow2 = openTopoAttribution.active ? footerTop + 63 : footerTop + 72;
-    const yRow3 = openTopoAttribution.active ? footerTop + 84 : footerTop + 98;
-    const yRow4 = openTopoAttribution.active ? footerTop + 102 : footerTop + 118;
-    const yRow5 = openTopoAttribution.active ? footerTop + 120 : footerTop + 138;
-
-    ctx.font = fpBox(isLand ? 11.5 : 10.5, 'bold', false);
-    ctx.fillStyle = '#0f172a';
-    ctx.fillText(
-      `• SISTEM KOORDINAT: ${coordSysValue}`,
-      box3X + 10,
-      yRow1,
-      box3ContentW
-    );
-
-    // 2. Datum Geodesi
-    ctx.fillStyle = '#1e293b';
-    ctx.fillText(
-      `• DATUM: ${datumInfo.name}`,
-      box3X + 10,
-      yRow2,
-      box3ContentW
-    );
-
-    // 3. Pusat Lembar Peta
-    ctx.fillStyle = '#0f172a';
-    ctx.fillText(
-      `• PUSAT LEMBAR PETA:`,
-      box3X + 10,
-      yRow3,
-      box3ContentW
-    );
-
-    ctx.font = fpBox(isLand ? 11 : 10.2, 'bold', true);
-    ctx.fillStyle = '#064e3b';
-    ctx.fillText(
-      `  UTM: ${Math.round(coverage.centerUtm[0])} mE, ${Math.round(
-        coverage.centerUtm[1]
-      )} mN`,
-      box3X + 10,
-      yRow4,
-      box3ContentW
-    );
-
-    ctx.fillStyle = '#0c4a6e';
-    ctx.fillText(
-      `  DMS: ${formatDMS(centerLatLon.lat, true)}, ${formatDMS(
-        centerLatLon.lon,
-        false
-      )}`,
-      box3X + 10,
-      yRow5,
-      box3ContentW
-    );
-
-    // 4. OpenTopoMap Origin & Usage License Credit (Only when OpenTopoMap is used for printing)
-    if (openTopoAttribution.active) {
-      ctx.strokeStyle = '#cbd5e1';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(box3X + 10, footerTop + 131);
-      ctx.lineTo(box3X + box3W - 10, footerTop + 131);
-      ctx.stroke();
-
-      ctx.font = fpBox(isLand ? 9.8 : 9.2, 'bold', false);
-      ctx.fillStyle = '#047857';
-      ctx.fillText(
-        openTopoAttribution.footerCreditText,
-        box3X + 10,
-        footerTop + 148,
-        box3ContentW
-      );
-    }
-
-    ctx.restore();
     // Restore High-DPI root scaling
     ctx.restore();
   }, [
@@ -4215,26 +3902,34 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
     ]);
   };
 
-  // Direct Print via Browser Print API
+  // Direct Print via Browser Print API (enforces FREE A4 guard)
   const handleDirectPrint = () => {
+    if (!isPrintPaperSizeAllowed(paperSize, isProActiveSync())) {
+      setPaperSize('A4');
+      setIsPrintPaperProModalOpen(true);
+      return;
+    }
     window.print();
   };
 
   /**
-   * Generates automatic filename format: "JudulPeta_Tanggal" (e.g. PETA_TOPOGRAFI_ONLINE_2026-10-31.png)
+   * Generates standardized unique filename (guaranteed unique per 1..N export):
+   * LANDNAV_<BASEMAP>_<KERTAS>_<KOORDINAT>_<DPI>dpi_<YYYY-MM-DD_HH-mm-ss>_<seq>_<ms><rnd>.<ext>
    */
-  const formatExportFilename = (extension: 'pdf' | 'png') => {
-    const rawTitle = mapTitle.trim() || `PETA_${activeMap.title.toUpperCase()}`;
-    const cleanTitle = rawTitle
-      .replace(/[/\\?%*:|"<>]/g, '')
-      .trim()
-      .replace(/\s+/g, '_');
-    const now = new Date();
-    const yyyy = now.getFullYear();
-    const mm = String(now.getMonth() + 1).padStart(2, '0');
-    const dd = String(now.getDate()).padStart(2, '0');
-    const dateStr = `${yyyy}-${mm}-${dd}`;
-    return `${cleanTitle}_${dateStr}.${extension}`;
+  const formatExportFilename = (extension: 'pdf' | 'png' | 'jpg') => {
+    const useOnlineBasemapName =
+      activeUseOpenTopoForPrint || printMapSourceMode === 'opentopo_only';
+    const basemapLabel = useOnlineBasemapName
+      ? effectiveOnlineProvider
+      : activeRasterMap?.title || activeMap.title;
+    return formatStandardizedExportFilename({
+      basemap: basemapLabel,
+      paperSize,
+      coordSystem: coordDisplayMode,
+      dpi: printDpi,
+      extension,
+      includeUniqueSuffix: true,
+    });
   };
 
   /**
@@ -4476,53 +4171,74 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
 
   /**
    * 4. REVERT & CLEANUP: Setelah canvas/blob dihasilkan, kembalikan ukuran container peta ke ukuran aslinya
+   *    dan PASTIKAN flag isExporting & exportInFlightRef selalu di-reset dalam blok finally.
    */
   const cleanupHighResExportCanvas = () => {
-    if (restoreSvgStrokesRef.current) {
-      restoreSvgStrokesRef.current();
-      restoreSvgStrokesRef.current = null;
+    try {
+      if (restoreSvgStrokesRef.current) {
+        restoreSvgStrokesRef.current();
+        restoreSvgStrokesRef.current = null;
+      }
+      const canvas = printCanvasRef.current;
+      if (canvas) {
+        canvas.width = printDims.baseWidthPx;
+        canvas.height = printDims.baseHeightPx;
+        canvas.removeAttribute('data-export-active');
+      }
+      drawPrintPreview(false);
+      rightMapInstanceRef.current.invalidateSize?.();
+      rightMapInstanceRef.current.fitBounds(coverage.boundsUtm, {
+        scaleRatio,
+        paperSize,
+        orientation,
+        utmZone: mapZone,
+        hemisphere: isSouthHemi ? 'S' : 'N',
+      });
+    } catch (cleanupErr) {
+      console.warn('[Print Cleanup]', cleanupErr);
+    } finally {
+      exportInFlightRef.current = false;
+      setIsExporting(false);
     }
-    const canvas = printCanvasRef.current;
-    if (canvas) {
-      canvas.width = printDims.baseWidthPx;
-      canvas.height = printDims.baseHeightPx;
-      canvas.removeAttribute('data-export-active');
-    }
-    drawPrintPreview(false);
-    rightMapInstanceRef.current.invalidateSize?.();
-    rightMapInstanceRef.current.fitBounds(coverage.boundsUtm, {
-      scaleRatio,
-      paperSize,
-      orientation,
-      utmZone: mapZone,
-      hemisphere: isSouthHemi ? 'S' : 'N',
-    });
-    setIsExporting(false);
   };
 
   // Export to High-Resolution GeoPDF (ISO 32000-1 /VP & /Measure + High-Quality 0.95 JPEG/PNG Basemap + Crisp Native jsPDF Vector Overlays)
   const handleExportPdf = async () => {
-    clearLastWebExportInfo();
-    setLastNativeExportInfo(null);
+    if (!isPrintPaperSizeAllowed(paperSize, isProActiveSync())) {
+      setPaperSize('A4');
+      setIsPrintPaperProModalOpen(true);
+      return;
+    }
+    if (exportInFlightRef.current) return;
+    exportInFlightRef.current = true;
+
+    // Defer revoking any previous export URL by 60s so an in-flight download #1 is never aborted by export #2
+    clearSavedExportInfo(60000);
+    setExportError(null);
     setIsExporting(true);
     setExportMessage(
       `Memproses GeoPDF ${paperSize} (${printDpi} DPI • ${printDims.widthPx}×${printDims.heightPx} px)...`
     );
+    let exportCanvasRef: HTMLCanvasElement | null = null;
+    let rawPdfBuffer: ArrayBuffer | null = null;
+    let geoPdfBytes: Uint8Array | null = null;
+    let blob: Blob | null = null;
     try {
-      // Render ONLY the pure stitched basemap tiles (+ calibrated raster overlay & optional Paper Print Clarity pass)
-      // onto the high-DPI canvas; all grids, ticks, labels, header, scalebar, north diagram, legend, and routes
-      // are drawn below as crisp native jsPDF vectors.
-      const { canvas, highResZoom, zoomForcing } = await prepareHighResExportCanvas({
+      const { canvas, highResZoom } = await prepareHighResExportCanvas({
         basemapOnly: true,
       });
+      exportCanvasRef = canvas;
 
       const isLand = orientation === 'landscape';
+      const pdfPaperDim = getPaperDimensionsMm(paperSize, orientation);
+      const pdfFormat: 'a4' | [number, number] =
+        paperSize === 'A4'
+          ? 'a4'
+          : [pdfPaperDim.paperWidthMm, pdfPaperDim.paperHeightMm];
       const pdf = new jsPDF({
         orientation: isLand ? 'landscape' : 'portrait',
         unit: 'mm',
-        // Keep proven A4 preset untouched; use exact ISO millimeter page box for A3 (420x297 mm)
-        // so jsPDF /MediaBox, addImage placement, and GeoPDF /BBox match with 0.0000 pt drift.
-        format: paperSize === 'A3' ? (isLand ? [420, 297] : [297, 420]) : 'a4',
+        format: pdfFormat,
         compress: false,
       });
 
@@ -4538,7 +4254,6 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
           ? 'EPSG:3857'
           : 'UTM';
 
-      // ONE unified PrintGeometry single source of truth read directly from actual pdf.internal.pageSize
       const actualPageW_mm = pdf.internal.pageSize.getWidth();
       const actualPageH_mm = pdf.internal.pageSize.getHeight();
       const printGeometry = buildUnifiedPrintGeometry({
@@ -4559,7 +4274,6 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
         orientation,
       });
 
-      // Exact floating-point pixel rectangle of the map frame on the actual uniform export canvas (canvasW x canvasH)
       const exportCanvasW = Math.max(1, canvas.width);
       const exportCanvasH = Math.max(1, canvas.height);
       const exactCanvasMapRect = {
@@ -4569,13 +4283,11 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
         sh: (printDims.mapFrameLogical.height / printDims.baseHeightPx) * exportCanvasH,
       };
 
-      // Exact inner map viewport rectangle (neatX_mm, neatY_mm, neatW_mm, neatH_mm) matching /BBox [llx lly urx ury]
       const mapX = printGeometry.neatX_mm;
       const mapY = printGeometry.neatY_mm;
       const mapW = printGeometry.neatW_mm;
       const mapH = printGeometry.neatH_mm;
 
-      // Embed high-quality (0.95 JPEG or PNG fallback) pure basemap canvas at exact (mapX, mapY, mapW, mapH)
       const pdfBasemap = extractHighQualityPdfBasemapCanvasDataUrl(
         canvas,
         exactCanvasMapRect,
@@ -4595,11 +4307,11 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
         'FAST'
       );
 
-      // Extract optional logo data URL for native PDF header rendering
       let logoDataUrl: string | null = null;
       if (logoImage) {
+        let lc: HTMLCanvasElement | null = null;
         try {
-          const lc = document.createElement('canvas');
+          lc = document.createElement('canvas');
           lc.width = logoImage.naturalWidth || 64;
           lc.height = logoImage.naturalHeight || 64;
           const lctx = lc.getContext('2d');
@@ -4607,14 +4319,13 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
             lctx.drawImage(logoImage, 0, 0, lc.width, lc.height);
             logoDataUrl = lc.toDataURL('image/png');
           }
-          releaseCanvasMemory(lc);
         } catch {
           logoDataUrl = null;
+        } finally {
+          if (lc) releaseCanvasMemory(lc);
         }
       }
 
-      // Render all overlays (blue DMS grid, green UTM grid, ticks, coordinate labels, neatline border,
-      // title header, scalebar, north diagram, legend text, and user routes/waypoints) as native jsPDF vectors
       renderPrintSheetNativePdfVectors(pdf, {
         paperSize,
         orientation,
@@ -4681,183 +4392,169 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
         }
       );
 
-      console.info(
-        '[GeoPDF Export]',
-        JSON.stringify({
-          paperSize,
-          orientation,
-          pageMm: [
-            Number(printGeometry.pageW_mm.toFixed(4)),
-            Number(printGeometry.pageH_mm.toFixed(4)),
-          ],
-          neatMm: [
-            Number(printGeometry.neatX_mm.toFixed(4)),
-            Number(printGeometry.neatY_mm.toFixed(4)),
-            Number(printGeometry.neatW_mm.toFixed(4)),
-            Number(printGeometry.neatH_mm.toFixed(4)),
-          ],
-          canvasPx: [pdfBasemap.width, pdfBasemap.height],
-          aspectDiff: Number(
-            Math.abs(
-              pdfBasemap.width / Math.max(1, pdfBasemap.height) -
-                printGeometry.neatW_mm / Math.max(1e-6, printGeometry.neatH_mm)
-            ).toFixed(6)
-          ),
-          BBoxPt: geoPdfMeta.bbox,
-        })
-      );
-
-      const rawPdfBuffer = pdf.output('arraybuffer');
-      const geoPdfBytes = injectGeoPdfViewportIntoPdfBytes(new Uint8Array(rawPdfBuffer), geoPdfMeta);
+      rawPdfBuffer = pdf.output('arraybuffer');
+      geoPdfBytes = injectGeoPdfViewportIntoPdfBytes(new Uint8Array(rawPdfBuffer), geoPdfMeta);
+      rawPdfBuffer = null;
 
       const filename = formatExportFilename('pdf');
-      const blob = new Blob([geoPdfBytes as unknown as BlobPart], { type: 'application/pdf' });
+      blob = new Blob([geoPdfBytes as unknown as BlobPart], { type: 'application/pdf' });
 
-      let catalogSuffix = '';
-      if (autoSaveToCatalog) {
-        const cleanTitle = mapTitle.trim() || `GeoPDF ${activeMap.title}`;
-        const catalogId = `geopdf-export-${Date.now()}`;
-        // Exclude A3/A4 paper margins, top title header, coordinate collar, and bottom legend:
-        // crop ONLY the pure map viewport image paired with its exact Web Mercator-aligned LatLngBounds.
-        const viewportSpec = computePrintStudioPureViewportCropSpec(
-          printDims,
-          coverage.boundsUtm,
-          mapZone,
-          isSouthHemi,
-          datum,
-          highResZoom
-        );
-        const pureViewport = extractPureCroppedCanvasDataUrl(canvas, viewportSpec.cropRect);
-        const viewportScaleAdjust = pureViewport.width / Math.max(1, viewportSpec.cropRect.sw);
-
-        const catalogItem: MapCatalogItem = {
-          ...activeMap,
-          id: catalogId,
-          title: `${cleanTitle} (GeoPDF ${paperSize})`,
-          subtitle: `${mapSubtitle || `Lembar Cetak ${paperSize}`} • 1:${scaleRatio.toLocaleString('id-ID')}`,
-          category: 'custom',
-          scaleLabel: `1:${scaleRatio.toLocaleString('id-ID')}`,
-          scaleRatio,
-          imageSrc: pureViewport.dataUrl,
-          thumbnailSrc: pureViewport.dataUrl,
-          fileSizeLabel: `${formatCatalogSizeBytes(geoPdfBytes.byteLength)} (${printDpi} DPI)`,
-          dimensions: { w: pureViewport.width, h: pureViewport.height },
-          calibration: {
-            ...activeMap.calibration,
-            ...viewportSpec.calibrationPatch,
-            widthPixels: pureViewport.width,
-            heightPixels: pureViewport.height,
-            pixelRef0: [0, 0],
-            pixelRef1: [pureViewport.width, pureViewport.height],
-            pixelsPerKm: Number(
-              (viewportSpec.calibrationPatch.pixelsPerKm * viewportScaleAdjust).toFixed(3)
-            ),
-          },
-          isCustom: true,
-          isOnlineTopo: false,
-          onlineTileProvider: undefined,
-          uploadedAt: new Date().toLocaleDateString('id-ID'),
-        };
-
-        try {
-          saveCustomMap(catalogItem);
-        } catch {
-          // ignore if storage quota reached
-        }
-
-        await saveMapToUnifiedCatalog({
-          id: catalogId,
-          name: `${cleanTitle} (GeoPDF ${paperSize})`,
-          type: 'geopdf',
-          bounds: viewportSpec.bounds,
-          sizeBytes: geoPdfBytes.byteLength,
-          thumbnailDataUrl: pureViewport.dataUrl,
-          binaryData: geoPdfBytes,
-          fileName: filename,
-          mimeType: 'application/pdf',
-          mapCatalogItem: catalogItem,
-          autoSaveToCatalog: true,
-        });
-
-        const sizeLabel = formatCatalogSizeBytes(geoPdfBytes.byteLength);
-        catalogSuffix = ` • Disimpan ke Manajemen & Katalog Peta (${sizeLabel})`;
-      }
-
-      const exportRes = await exportPrintBlobFile({
-        fileName: filename,
-        blob,
-        savedToCatalog: autoSaveToCatalog,
+      // PRIMARY SAVE FIRST: never let optional catalog quota errors block local file download/save
+      const saveRes = await saveExportFile({
+        data: blob,
+        filename,
+        mimeType: 'application/pdf',
         keepBlobUrlAlive: true,
       });
 
-      if (exportRes.savedToNativeDocuments || exportRes.usedCacheFallback) {
-        clearLastWebExportInfo();
-        onCatalogUpdated?.(exportRes.humanReadableToast || exportRes.toastMessage);
-        setExportMessage(`✓ ${exportRes.humanReadableToast || exportRes.toastMessage}`);
-        if (exportRes.uri) {
-          setLastNativeExportInfo({
-            filename: exportRes.sanitizedFilename || filename,
-            uri: exportRes.uri,
-          });
-        }
-      } else {
-        setLastNativeExportInfo(null);
-        const sizeLabel = formatCatalogSizeBytes(geoPdfBytes.byteLength);
-        const webBlobUrl =
-          exportRes.blobUrl ||
-          (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
-            ? URL.createObjectURL(blob)
-            : '');
-        if (webBlobUrl) {
-          setLastWebExportInfo({
-            filename,
-            blobUrl: webBlobUrl,
-            blob,
-            mimeType: 'application/pdf',
-            kind: 'GeoPDF',
-            sizeLabel,
-          });
-        }
-        if (autoSaveToCatalog) {
+      // OPTIONAL OFFLINE CATALOG COPY (isolated try/catch so quota failures never block primary save)
+      let catalogWarning: string | undefined;
+      if (autoSaveToCatalog && geoPdfBytes) {
+        try {
           const cleanTitle = mapTitle.trim() || `GeoPDF ${activeMap.title}`;
-          onCatalogUpdated?.(
-            `✓ GeoPDF "${cleanTitle}" (${sizeLabel}) otomatis disimpan ke Manajemen & Katalog Peta.`
+          const catalogId = `geopdf-export-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+          const viewportSpec = computePrintStudioPureViewportCropSpec(
+            printDims,
+            coverage.boundsUtm,
+            mapZone,
+            isSouthHemi,
+            datum,
+            highResZoom
           );
+          const pureViewport = extractPureCroppedCanvasDataUrl(canvas, viewportSpec.cropRect);
+          const viewportScaleAdjust = pureViewport.width / Math.max(1, viewportSpec.cropRect.sw);
+
+          const catalogItem: MapCatalogItem = {
+            ...activeMap,
+            id: catalogId,
+            title: `${cleanTitle} (GeoPDF ${paperSize})`,
+            subtitle: `${mapSubtitle || `Lembar Cetak ${paperSize}`} • 1:${scaleRatio.toLocaleString('id-ID')}`,
+            category: 'custom',
+            scaleLabel: `1:${scaleRatio.toLocaleString('id-ID')}`,
+            scaleRatio,
+            imageSrc: pureViewport.dataUrl,
+            thumbnailSrc: pureViewport.dataUrl,
+            fileSizeLabel: `${formatCatalogSizeBytes(geoPdfBytes.byteLength)} (${printDpi} DPI)`,
+            dimensions: { w: pureViewport.width, h: pureViewport.height },
+            calibration: {
+              ...activeMap.calibration,
+              ...viewportSpec.calibrationPatch,
+              widthPixels: pureViewport.width,
+              heightPixels: pureViewport.height,
+              pixelRef0: [0, 0],
+              pixelRef1: [pureViewport.width, pureViewport.height],
+              pixelsPerKm: Number(
+                (viewportSpec.calibrationPatch.pixelsPerKm * viewportScaleAdjust).toFixed(3)
+              ),
+            },
+            isCustom: true,
+            isOnlineTopo: false,
+            onlineTileProvider: undefined,
+            uploadedAt: new Date().toLocaleDateString('id-ID'),
+          };
+
+          try {
+            saveCustomMap(catalogItem);
+          } catch {
+            // ignore if localStorage quota reached
+          }
+
+          await saveMapToUnifiedCatalog({
+            id: catalogId,
+            name: `${cleanTitle} (GeoPDF ${paperSize})`,
+            type: 'geopdf',
+            bounds: viewportSpec.bounds,
+            sizeBytes: geoPdfBytes.byteLength,
+            thumbnailDataUrl: pureViewport.dataUrl,
+            binaryData: geoPdfBytes,
+            fileName: saveRes.filename,
+            mimeType: 'application/pdf',
+            mapCatalogItem: catalogItem,
+            autoSaveToCatalog: true,
+          });
+
+          onCatalogUpdated?.();
+        } catch (catErr) {
+          console.warn('[GeoPDF Catalog Auto-Save]', catErr);
+          catalogWarning = 'Salinan Katalog Offline dilewati (kuota penyimpanan penuh).';
         }
-        const needsTapHint = exportRes.userActivationActive === false || exportRes.isEmbeddedFrame;
-        setExportMessage(
-          needsTapHint
-            ? `✓ GeoPDF ${paperSize} siap (${sizeLabel} • ${printDpi} DPI): ${filename}${catalogSuffix} — Ketuk "Simpan File" di samping jika belum otomatis tersimpan.`
-            : `✓ Berhasil mengunduh GeoPDF ${paperSize} (${printDpi} DPI • Zoom ${highResZoom} • Multiplier ${zoomForcing.multiplier}x): ${filename}${catalogSuffix}`
-        );
       }
-    } catch (err: any) {
+
+      const previewBlobUrl =
+        saveRes.blobUrl ||
+        (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+          ? URL.createObjectURL(blob)
+          : '');
+
+      setExportMessage(null);
+      setExportError(null);
+      setSavedExportInfo({
+        filename: saveRes.filename,
+        blobUrl: previewBlobUrl,
+        blob,
+        mimeType: 'application/pdf',
+        kind: 'GeoPDF',
+        sizeLabel: saveRes.sizeLabel,
+        folderPath: saveRes.folderPath,
+        fullDisplayPath: saveRes.fullDisplayPath,
+        nativeUri: saveRes.uri,
+        catalogWarning,
+      });
+    } catch (err: unknown) {
       console.error('GeoPDF export error:', err);
-      clearLastWebExportInfo();
-      setLastNativeExportInfo(null);
-      setExportMessage(`Gagal export GeoPDF: ${err?.message || 'Error tidak diketahui'}`);
+      clearSavedExportInfo(60000);
+      setExportMessage(null);
+      setExportError({
+        kind: 'GeoPDF',
+        message: formatExportErrorWithMemoryHint(err, 'Gagal menyimpan GeoPDF'),
+      });
     } finally {
+      rawPdfBuffer = null;
+      geoPdfBytes = null;
+      blob = null;
+      if (exportCanvasRef) {
+        releaseCanvasMemory(exportCanvasRef);
+        exportCanvasRef = null;
+      }
       cleanupHighResExportCanvas();
+      exportInFlightRef.current = false;
+      setIsExporting(false);
     }
   };
 
-  // Export to Ultra-High-Resolution Lossless PNG Image (75 / 150 / 200 DPI)
-  const handleExportPng = async () => {
-    clearLastWebExportInfo();
-    setLastNativeExportInfo(null);
+  // Shared raster canvas export pipeline for PNG & JPG (identical layout, single save helper, safe RAM cleanup)
+  const handleExportRasterImage = async (kind: 'PNG' | 'JPG') => {
+    if (!isPrintPaperSizeAllowed(paperSize, isProActiveSync())) {
+      setPaperSize('A4');
+      setIsPrintPaperProModalOpen(true);
+      return;
+    }
+    if (exportInFlightRef.current) return;
+    exportInFlightRef.current = true;
+
+    const ext = kind === 'PNG' ? 'png' : 'jpg';
+    const mimeType = kind === 'PNG' ? 'image/png' : 'image/jpeg';
+    // Defer revoking previous export URL so download #1 is never aborted when export #2 starts
+    clearSavedExportInfo(60000);
+    setExportError(null);
     setIsExporting(true);
     setExportMessage(
-      `Memproses PNG ${paperSize} (${printDpi} DPI • ${printDims.widthPx}×${printDims.heightPx} px)...`
+      `Memproses ${kind} ${paperSize} (${printDpi} DPI • ${printDims.widthPx}×${printDims.heightPx} px)...`
     );
+    let exportCanvasRef: HTMLCanvasElement | null = null;
+    let imageBlob: Blob | null = null;
+    let imageBytes: Uint8Array | null = null;
     try {
-      const { canvas, highResZoom, zoomForcing } = await prepareHighResExportCanvas();
+      const { canvas, highResZoom } = await prepareHighResExportCanvas();
+      exportCanvasRef = canvas;
 
-      const filename = formatExportFilename('png');
-      const pngBlob = await new Promise<Blob>((resolve, reject) => {
+      const filename = formatExportFilename(ext);
+      imageBlob = await new Promise<Blob>((resolve, reject) => {
         const fallbackToDataUrl = () => {
           try {
-            const pngDataUrl = canvas.toDataURL('image/png');
-            fetch(pngDataUrl)
+            const dataUrl =
+              kind === 'JPG' ? canvas.toDataURL('image/jpeg', 0.94) : canvas.toDataURL('image/png');
+            fetch(dataUrl)
               .then((r) => r.blob())
               .then(resolve)
               .catch(reject);
@@ -4866,146 +4563,149 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
           }
         };
         if (typeof canvas.toBlob === 'function') {
-          canvas.toBlob((b) => {
-            if (b && b.size > 0) {
-              resolve(b);
-            } else {
-              fallbackToDataUrl();
-            }
-          }, 'image/png');
+          canvas.toBlob(
+            (b) => {
+              if (b && b.size > 0) {
+                resolve(b);
+              } else {
+                fallbackToDataUrl();
+              }
+            },
+            mimeType,
+            kind === 'JPG' ? 0.94 : undefined
+          );
         } else {
           fallbackToDataUrl();
         }
       });
 
-      let catalogSuffix = '';
-      if (autoSaveToCatalog) {
-        const cleanTitle = mapTitle.trim() || `PNG ${activeMap.title}`;
-        const catalogId = `png-export-${Date.now()}`;
-        const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
-        // Exclude A3/A4 paper margins, top title header, coordinate collar, and bottom legend:
-        // crop ONLY the pure map viewport image paired with its exact Web Mercator-aligned LatLngBounds.
-        const viewportSpec = computePrintStudioPureViewportCropSpec(
-          printDims,
-          coverage.boundsUtm,
-          mapZone,
-          isSouthHemi,
-          datum,
-          highResZoom
-        );
-        const pureViewport = extractPureCroppedCanvasDataUrl(canvas, viewportSpec.cropRect);
-        const viewportScaleAdjust = pureViewport.width / Math.max(1, viewportSpec.cropRect.sw);
-
-        const catalogItem: MapCatalogItem = {
-          ...activeMap,
-          id: catalogId,
-          title: `${cleanTitle} (PNG ${paperSize})`,
-          subtitle: `${mapSubtitle || `Lembar Cetak ${paperSize}`} • 1:${scaleRatio.toLocaleString('id-ID')}`,
-          category: 'custom',
-          scaleLabel: `1:${scaleRatio.toLocaleString('id-ID')}`,
-          scaleRatio,
-          imageSrc: pureViewport.dataUrl,
-          thumbnailSrc: pureViewport.dataUrl,
-          fileSizeLabel: `${formatCatalogSizeBytes(pngBytes.byteLength)} (${printDpi} DPI)`,
-          dimensions: { w: pureViewport.width, h: pureViewport.height },
-          calibration: {
-            ...activeMap.calibration,
-            ...viewportSpec.calibrationPatch,
-            widthPixels: pureViewport.width,
-            heightPixels: pureViewport.height,
-            pixelRef0: [0, 0],
-            pixelRef1: [pureViewport.width, pureViewport.height],
-            pixelsPerKm: Number(
-              (viewportSpec.calibrationPatch.pixelsPerKm * viewportScaleAdjust).toFixed(3)
-            ),
-          },
-          isCustom: true,
-          isOnlineTopo: false,
-          onlineTileProvider: undefined,
-          uploadedAt: new Date().toLocaleDateString('id-ID'),
-        };
-
-        try {
-          saveCustomMap(catalogItem);
-        } catch {
-          // ignore if storage quota reached
-        }
-
-        await saveMapToUnifiedCatalog({
-          id: catalogId,
-          name: `${cleanTitle} (PNG ${paperSize})`,
-          type: 'geotiff',
-          bounds: viewportSpec.bounds,
-          sizeBytes: pngBytes.byteLength,
-          thumbnailDataUrl: pureViewport.dataUrl,
-          binaryData: pngBytes,
-          fileName: filename,
-          mimeType: 'image/png',
-          mapCatalogItem: catalogItem,
-          autoSaveToCatalog: true,
-        });
-
-        const sizeLabel = formatCatalogSizeBytes(pngBytes.byteLength);
-        catalogSuffix = ` • Disimpan ke Manajemen & Katalog Peta (${sizeLabel})`;
-      }
-
-      const exportRes = await exportPrintBlobFile({
-        fileName: filename,
-        blob: pngBlob,
-        savedToCatalog: autoSaveToCatalog,
+      // PRIMARY SAVE FIRST: never let optional catalog quota errors block local file download/save
+      const saveRes = await saveExportFile({
+        data: imageBlob,
+        filename,
+        mimeType,
         keepBlobUrlAlive: true,
       });
 
-      if (exportRes.savedToNativeDocuments || exportRes.usedCacheFallback) {
-        clearLastWebExportInfo();
-        onCatalogUpdated?.(exportRes.humanReadableToast || exportRes.toastMessage);
-        setExportMessage(`✓ ${exportRes.humanReadableToast || exportRes.toastMessage}`);
-        if (exportRes.uri) {
-          setLastNativeExportInfo({
-            filename: exportRes.sanitizedFilename || filename,
-            uri: exportRes.uri,
-          });
-        }
-      } else {
-        setLastNativeExportInfo(null);
-        const sizeLabel = formatCatalogSizeBytes(pngBlob.size);
-        const webBlobUrl =
-          exportRes.blobUrl ||
-          (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
-            ? URL.createObjectURL(pngBlob)
-            : '');
-        if (webBlobUrl) {
-          setLastWebExportInfo({
-            filename,
-            blobUrl: webBlobUrl,
-            blob: pngBlob,
-            mimeType: 'image/png',
-            kind: 'PNG',
-            sizeLabel,
-          });
-        }
-        if (autoSaveToCatalog) {
-          const cleanTitle = mapTitle.trim() || `PNG ${activeMap.title}`;
-          onCatalogUpdated?.(
-            `✓ PNG "${cleanTitle}" (${sizeLabel}) otomatis disimpan ke Manajemen & Katalog Peta.`
+      // OPTIONAL OFFLINE CATALOG COPY (isolated try/catch so quota failures never block primary save)
+      let catalogWarning: string | undefined;
+      if (autoSaveToCatalog) {
+        try {
+          const cleanTitle = mapTitle.trim() || `${kind} ${activeMap.title}`;
+          const catalogId = `${ext}-export-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+          imageBytes = new Uint8Array(await imageBlob.arrayBuffer());
+          const viewportSpec = computePrintStudioPureViewportCropSpec(
+            printDims,
+            coverage.boundsUtm,
+            mapZone,
+            isSouthHemi,
+            datum,
+            highResZoom
           );
+          const pureViewport = extractPureCroppedCanvasDataUrl(canvas, viewportSpec.cropRect);
+          const viewportScaleAdjust = pureViewport.width / Math.max(1, viewportSpec.cropRect.sw);
+
+          const catalogItem: MapCatalogItem = {
+            ...activeMap,
+            id: catalogId,
+            title: `${cleanTitle} (${kind} ${paperSize})`,
+            subtitle: `${mapSubtitle || `Lembar Cetak ${paperSize}`} • 1:${scaleRatio.toLocaleString('id-ID')}`,
+            category: 'custom',
+            scaleLabel: `1:${scaleRatio.toLocaleString('id-ID')}`,
+            scaleRatio,
+            imageSrc: pureViewport.dataUrl,
+            thumbnailSrc: pureViewport.dataUrl,
+            fileSizeLabel: `${formatCatalogSizeBytes(imageBytes.byteLength)} (${printDpi} DPI)`,
+            dimensions: { w: pureViewport.width, h: pureViewport.height },
+            calibration: {
+              ...activeMap.calibration,
+              ...viewportSpec.calibrationPatch,
+              widthPixels: pureViewport.width,
+              heightPixels: pureViewport.height,
+              pixelRef0: [0, 0],
+              pixelRef1: [pureViewport.width, pureViewport.height],
+              pixelsPerKm: Number(
+                (viewportSpec.calibrationPatch.pixelsPerKm * viewportScaleAdjust).toFixed(3)
+              ),
+            },
+            isCustom: true,
+            isOnlineTopo: false,
+            onlineTileProvider: undefined,
+            uploadedAt: new Date().toLocaleDateString('id-ID'),
+          };
+
+          try {
+            saveCustomMap(catalogItem);
+          } catch {
+            // ignore if localStorage quota reached
+          }
+
+          await saveMapToUnifiedCatalog({
+            id: catalogId,
+            name: `${cleanTitle} (${kind} ${paperSize})`,
+            type: 'geotiff',
+            bounds: viewportSpec.bounds,
+            sizeBytes: imageBytes.byteLength,
+            thumbnailDataUrl: pureViewport.dataUrl,
+            binaryData: imageBytes,
+            fileName: saveRes.filename,
+            mimeType,
+            mapCatalogItem: catalogItem,
+            autoSaveToCatalog: true,
+          });
+
+          onCatalogUpdated?.();
+        } catch (catErr) {
+          console.warn(`[${kind} Catalog Auto-Save]`, catErr);
+          catalogWarning = 'Salinan Katalog Offline dilewati (kuota penyimpanan penuh).';
+        } finally {
+          imageBytes = null;
         }
-        const needsTapHint = exportRes.userActivationActive === false || exportRes.isEmbeddedFrame;
-        setExportMessage(
-          needsTapHint
-            ? `✓ PNG ${paperSize} siap (${sizeLabel} • ${printDpi} DPI): ${filename}${catalogSuffix} — Ketuk "Simpan File" di samping jika belum otomatis tersimpan.`
-            : `✓ Berhasil mengunduh PNG ${paperSize} (${printDpi} DPI • Zoom ${highResZoom} • Multiplier ${zoomForcing.multiplier}x): ${filename}${catalogSuffix}`
-        );
       }
-    } catch (err: any) {
-      console.error('PNG export error:', err);
-      clearLastWebExportInfo();
-      setLastNativeExportInfo(null);
-      setExportMessage(`Gagal export PNG: ${err?.message || 'Error tidak diketahui'}`);
+
+      const previewBlobUrl =
+        saveRes.blobUrl ||
+        (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+          ? URL.createObjectURL(imageBlob)
+          : '');
+
+      setExportMessage(null);
+      setExportError(null);
+      setSavedExportInfo({
+        filename: saveRes.filename,
+        blobUrl: previewBlobUrl,
+        blob: imageBlob,
+        mimeType,
+        kind,
+        sizeLabel: saveRes.sizeLabel,
+        folderPath: saveRes.folderPath,
+        fullDisplayPath: saveRes.fullDisplayPath,
+        nativeUri: saveRes.uri,
+        catalogWarning,
+      });
+    } catch (err: unknown) {
+      console.error(`${kind} export error:`, err);
+      clearSavedExportInfo(60000);
+      setExportMessage(null);
+      setExportError({
+        kind,
+        message: formatExportErrorWithMemoryHint(err, `Gagal menyimpan ${kind}`),
+      });
     } finally {
+      imageBytes = null;
+      imageBlob = null;
+      if (exportCanvasRef) {
+        releaseCanvasMemory(exportCanvasRef);
+        exportCanvasRef = null;
+      }
       cleanupHighResExportCanvas();
+      exportInFlightRef.current = false;
+      setIsExporting(false);
     }
   };
+
+  const handleExportPng = () => handleExportRasterImage('PNG');
+  const handleExportJpg = () => handleExportRasterImage('JPG');
 
   if (!isOpen) return null;
 
@@ -5129,52 +4829,39 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
               <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 sm:gap-2 w-full">
                 <div className="flex items-center justify-between sm:justify-start gap-2 text-[10px] sm:text-[11px] shrink-0">
                   <span className="font-bold text-emerald-300">
-                    Resolusi GeoPDF &amp; PNG (75–300 DPI):
+                    Resolusi GeoPDF, PNG &amp; JPG (75–300 DPI):
                   </span>
-                  <span className="font-mono text-[10px] text-amber-300">
-                    {printDims.widthPx}×{printDims.heightPx} px
+                  <span
+                    data-testid="print-active-dpi-badge"
+                    className="font-mono text-[10px] font-bold text-amber-300"
+                  >
+                    {printDpi} DPI • {printDims.widthPx}×{printDims.heightPx} px
                   </span>
                 </div>
 
                 <div className="grid grid-cols-4 gap-1 font-semibold text-[10px] sm:text-[11px] w-full sm:w-auto">
-                  {[
-                    {
-                      dpi: 75,
-                      label: '75 DPI',
-                      sub: paperSize === 'A3' ? (orientation === 'landscape' ? '1240×877' : '877×1240') : orientation === 'landscape' ? '877×620' : '620×877',
-                    },
-                    {
-                      dpi: 150,
-                      label: '150 DPI',
-                      sub: paperSize === 'A3' ? (orientation === 'landscape' ? '2480×1754' : '1754×2480') : orientation === 'landscape' ? '1754×1240' : '1240×1754',
-                    },
-                    {
-                      dpi: 200,
-                      label: '200 DPI',
-                      sub: paperSize === 'A3' ? (orientation === 'landscape' ? '3307×2339' : '2339×3307') : orientation === 'landscape' ? '2339×1654' : '1654×2339',
-                    },
-                    {
-                      dpi: 300,
-                      label: '300 DPI',
-                      sub: paperSize === 'A3' ? (orientation === 'landscape' ? '4960×3508' : '3508×4960') : orientation === 'landscape' ? '3508×2480' : '2480×3508',
-                    },
-                  ].map((opt) => (
-                    <button
-                      key={opt.dpi}
-                      type="button"
-                      data-testid={`print-dpi-${opt.dpi}-btn`}
-                      disabled={isExporting}
-                      onClick={() => setPrintDpi(opt.dpi)}
-                      className={`py-0.5 px-1.5 rounded-lg border text-center leading-tight transition-all ${
-                        printDpi === opt.dpi
-                          ? 'bg-emerald-600 text-white border-emerald-400 shadow'
-                          : 'bg-slate-950 text-slate-300 border-slate-800 hover:bg-slate-800'
-                      } ${isExporting ? 'opacity-50 cursor-not-allowed' : ''}`}
-                    >
-                      <div>{opt.label}</div>
-                      <div className="text-[8px] font-mono opacity-85">{opt.sub}</div>
-                    </button>
-                  ))}
+                  {[75, 150, 200, 300].map((dpiVal) => {
+                    const dimForDpi = calculateHighDpiPrintDimensions(orientation, dpiVal, paperSize);
+                    return (
+                      <button
+                        key={dpiVal}
+                        type="button"
+                        data-testid={`print-dpi-${dpiVal}-btn`}
+                        disabled={isExporting}
+                        onClick={() => setPrintDpi(dpiVal)}
+                        className={`py-0.5 px-1.5 rounded-lg border text-center leading-tight transition-all ${
+                          printDpi === dpiVal
+                            ? 'bg-emerald-600 text-white border-emerald-400 shadow'
+                            : 'bg-slate-950 text-slate-300 border-slate-800 hover:bg-slate-800'
+                        } ${isExporting ? 'opacity-50 cursor-not-allowed' : ''}`}
+                      >
+                        <div>{dpiVal} DPI</div>
+                        <div className="text-[8px] font-mono opacity-85">
+                          {dimForDpi.widthPx}×{dimForDpi.heightPx}
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -5207,23 +4894,23 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
 
                 <label
                   data-testid="print-auto-save-catalog-label"
-                  className="flex items-center gap-2 px-2 py-1 rounded-lg bg-emerald-950/50 border border-emerald-500/40 cursor-pointer hover:bg-emerald-950/80 transition-colors"
+                  className="flex items-start sm:items-center gap-2 px-2 py-1 rounded-lg bg-emerald-950/50 border border-emerald-500/40 cursor-pointer hover:bg-emerald-950/80 transition-colors"
                 >
                   <input
                     type="checkbox"
                     data-testid="print-auto-save-catalog-checkbox"
                     checked={autoSaveToCatalog}
-                    onChange={(e) => setAutoSaveToCatalog(e.target.checked)}
-                    className="w-3.5 h-3.5 rounded accent-emerald-500 cursor-pointer shrink-0"
+                    onChange={(e) => handleToggleAutoSaveToCatalog(e.target.checked)}
+                    className="w-3.5 h-3.5 mt-0.5 sm:mt-0 rounded accent-emerald-500 cursor-pointer shrink-0"
                   />
-                  <span className="text-[10px] sm:text-[11px] font-bold text-emerald-200 leading-tight truncate">
+                  <span className="text-[10px] sm:text-[11px] font-bold text-emerald-200 leading-snug break-words">
                     Simpan otomatis ke Manajemen &amp; Katalog Peta (Offline)
                   </span>
                 </label>
               </div>
 
-              {/* Bottom: Export GeoPDF, Export PNG & Browser Print Buttons */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1 text-[10px] sm:text-[11px] w-full">
+              {/* Bottom: Export GeoPDF, PNG, JPG & Browser Print Buttons */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 text-[10px] sm:text-[11px] w-full">
                 <button
                   type="button"
                   data-testid="export-geopdf-btn"
@@ -5270,96 +4957,202 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
 
                 <button
                   type="button"
+                  data-testid="export-jpg-btn"
+                  onClick={handleExportJpg}
+                  disabled={isExporting}
+                  className={`py-1 px-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center justify-center gap-1 shadow transition-colors ${
+                    isExporting ? 'opacity-60 cursor-not-allowed' : ''
+                  }`}
+                >
+                  {isExporting ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                      <span className="truncate">Memproses...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download className="w-3 h-3 shrink-0" />
+                      <span className="truncate">Unduh JPG ({printDpi} DPI)</span>
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
                   data-testid="direct-browser-print-btn"
                   onClick={handleDirectPrint}
                   disabled={isExporting}
-                  className={`col-span-2 sm:col-span-1 py-1 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold flex items-center justify-center gap-1 transition-colors ${
+                  className={`py-1 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold flex items-center justify-center gap-1 transition-colors ${
                     isExporting ? 'opacity-60 cursor-not-allowed' : ''
                   }`}
                 >
                   <Printer className="w-3 h-3 text-amber-400 shrink-0" />
-                  <span className="truncate">Cetak Langsung (Browser Print)</span>
+                  <span className="truncate">Cetak Langsung</span>
                 </button>
               </div>
             </div>
           </div>
 
-          {exportMessage && (
-            <div className="px-2.5 py-1.5 bg-slate-900 border border-emerald-500/50 rounded-lg text-emerald-300 text-[10.5px] flex items-center justify-between gap-2 flex-wrap">
-              <span className="min-w-0 flex-1 break-words">{exportMessage}</span>
-              {lastNativeExportInfo?.uri && (
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    data-testid="print-export-share-btn"
-                    onClick={() =>
-                      void shareNativeExportedFile(
-                        lastNativeExportInfo.filename,
-                        lastNativeExportInfo.uri
-                      )
-                    }
-                    className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white text-[10.5px] font-bold transition-colors cursor-pointer"
-                  >
-                    Bagikan / Buka
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Tutup pesan ekspor"
-                    onClick={() => {
-                      setExportMessage(null);
-                      setLastNativeExportInfo(null);
-                    }}
-                    className="px-1.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10.5px] font-bold cursor-pointer"
-                  >
-                    ✕
-                  </button>
+          {!savedExportInfo && exportError && (
+            <div
+              data-testid="print-export-error-banner"
+              role="alert"
+              className="px-3 py-2 bg-rose-950/90 border border-rose-500/60 rounded-xl shadow-lg flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+            >
+              <div className="min-w-0 w-full sm:flex-1">
+                <div className="text-xs font-extrabold tracking-wide text-rose-300 uppercase">
+                  GAGAL MENYIMPAN ({exportError.kind})
                 </div>
+                <p className="text-[10.5px] text-rose-100 leading-snug break-words mt-0.5">
+                  {exportError.message}
+                </p>
+              </div>
+              <div className="flex items-center justify-end gap-1.5 shrink-0 flex-wrap">
+                <button
+                  type="button"
+                  data-testid="print-export-retry-btn"
+                  disabled={isExporting}
+                  onClick={() => {
+                    const retryKind = exportError.kind;
+                    setExportError(null);
+                    if (retryKind === 'GeoPDF') void handleExportPdf();
+                    else if (retryKind === 'PNG') void handleExportPng();
+                    else void handleExportJpg();
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 active:bg-amber-600 text-slate-950 text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                  <span>Coba Lagi</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="print-export-error-close-btn"
+                  aria-label="Tutup pesan error"
+                  onClick={() => setExportError(null)}
+                  className="p-1.5 rounded-lg bg-rose-900/70 hover:bg-rose-800 text-rose-100 hover:text-white transition-colors cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!savedExportInfo && !exportError && exportMessage && (
+            <div
+              data-testid="print-export-progress-banner"
+              className="px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-slate-200 text-[10.5px] flex items-center justify-between gap-2"
+            >
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                {isExporting && <Loader2 className="w-3.5 h-3.5 text-amber-400 animate-spin shrink-0" />}
+                <span className="min-w-0 break-words">{exportMessage}</span>
+              </div>
+              {!isExporting && (
+                <button
+                  type="button"
+                  aria-label="Tutup pesan"
+                  onClick={() => setExportMessage(null)}
+                  className="p-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors shrink-0 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
               )}
-              {!lastNativeExportInfo?.uri && lastWebExportInfo && (
-                <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-                  <a
-                    href={lastWebExportInfo.blobUrl}
-                    download={lastWebExportInfo.filename}
-                    data-testid="print-export-manual-download-btn"
-                    className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white text-[10.5px] font-bold transition-colors cursor-pointer inline-flex items-center gap-1"
-                  >
-                    <Download className="w-3 h-3 shrink-0" />
-                    <span>Simpan File ({lastWebExportInfo.sizeLabel})</span>
-                  </a>
+            </div>
+          )}
+
+          {savedExportInfo && (
+            <div
+              data-testid="print-export-success-banner"
+              role="status"
+              aria-live="polite"
+              className="px-3 py-2 bg-slate-900/95 border border-emerald-500/60 rounded-xl shadow-lg flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+            >
+              <div className="min-w-0 w-full sm:flex-1">
+                <div className="flex items-center gap-1.5 text-xs font-extrabold tracking-wide text-emerald-400 uppercase">
+                  <Check className="w-3.5 h-3.5 shrink-0" />
+                  <span>PETA BERHASIL DISIMPAN ({savedExportInfo.kind})</span>
+                </div>
+                <p className="text-[11px] font-mono text-slate-100 truncate mt-0.5">
+                  {savedExportInfo.filename}
+                </p>
+                <p className="text-[10.5px] text-slate-300 leading-tight break-words">
+                  Tersimpan otomatis di penyimpanan lokal — {savedExportInfo.folderPath} • {savedExportInfo.sizeLabel}
+                </p>
+                {savedExportInfo.catalogWarning && (
+                  <p className="text-[10px] text-amber-300 leading-tight mt-0.5">
+                    {savedExportInfo.catalogWarning}
+                  </p>
+                )}
+              </div>
+              <div className="flex items-center justify-end gap-1.5 shrink-0 flex-wrap">
+                <button
+                  type="button"
+                  data-testid="print-export-view-btn"
+                  onClick={() => {
+                    setViewerError(null);
+                    setViewerExportInfo(savedExportInfo);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm"
+                >
+                  <Eye className="w-3.5 h-3.5 shrink-0" />
+                  <span>Lihat</span>
+                </button>
+                {saveFilePickerAvailable && (
                   <button
                     type="button"
-                    data-testid="print-export-web-share-btn"
+                    data-testid="print-export-save-as-btn"
                     onClick={() => {
-                      void shareOrSaveWebBlobFile({
-                        fileName: lastWebExportInfo.filename,
-                        blob: lastWebExportInfo.blob,
-                        mimeType: lastWebExportInfo.mimeType,
-                        blobUrl: lastWebExportInfo.blobUrl,
-                      }).then((outcome) => {
-                        if (outcome === 'shared' || outcome === 'saved_picker') {
-                          setExportMessage(
-                            `✓ ${lastWebExportInfo.kind} berhasil disimpan/dibagikan: ${lastWebExportInfo.filename}`
-                          );
-                        }
+                      void saveBlobWithFilePicker({
+                        blob: savedExportInfo.blob,
+                        filename: savedExportInfo.filename,
+                        mimeType: savedExportInfo.mimeType,
+                      }).catch((pickerErr: unknown) => {
+                        setExportError({
+                          kind: savedExportInfo.kind,
+                          message: formatExportErrorWithMemoryHint(
+                            pickerErr,
+                            `Gagal menyimpan lewat dialog Simpan Sebagai`
+                          ),
+                        });
                       });
                     }}
-                    className="px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-[10.5px] font-bold transition-colors cursor-pointer"
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 active:bg-slate-800 border border-slate-500 text-slate-100 text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm"
                   >
-                    Bagikan / Simpan ke HP
+                    <Download className="w-3.5 h-3.5 shrink-0" />
+                    <span>Simpan Sebagai</span>
                   </button>
-                  <button
-                    type="button"
-                    aria-label="Tutup pesan ekspor"
-                    onClick={() => {
-                      setExportMessage(null);
-                      clearLastWebExportInfo();
-                    }}
-                    className="px-1.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10.5px] font-bold cursor-pointer"
-                  >
-                    ✕
-                  </button>
-                </div>
-              )}
+                )}
+                <button
+                  type="button"
+                  data-testid="print-export-share-btn"
+                  onClick={() => {
+                    void shareSavedExportFile({
+                      filename: savedExportInfo.filename,
+                      blob: savedExportInfo.blob,
+                      mimeType: savedExportInfo.mimeType,
+                      nativeUri: savedExportInfo.nativeUri,
+                      blobUrl: savedExportInfo.blobUrl,
+                    }).catch((shareErr: unknown) => {
+                      const msg =
+                        shareErr instanceof Error ? shareErr.message : String(shareErr || '');
+                      if (/cancel|abort|dismiss/i.test(msg)) return;
+                      console.warn('[Print Share]', msg);
+                    });
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white text-[11px] font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer shadow-sm"
+                >
+                  <Share2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>Bagikan</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="print-export-close-btn"
+                  aria-label="Tutup notifikasi"
+                  onClick={() => clearSavedExportInfo(60000)}
+                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
           )}
 
@@ -5671,6 +5464,11 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
                       {formatDMS(centerLatLon.lon, false)}
                     </div>
                   )}
+                  {coordDisplayMode === 'GEO_DD' && (
+                    <div className="text-sky-300 font-semibold">
+                      Lat/Long DD: {centerLatLon.lat.toFixed(6)}°, {centerLatLon.lon.toFixed(6)}°
+                    </div>
+                  )}
                   {coordDisplayMode === 'NONE' && (
                     <div className="text-rose-300 font-semibold">
                       Mode: Tanpa Lat/Long & Tanpa Easting/Northing
@@ -5685,7 +5483,7 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
             </div>
 
             {/* ============================================================== */}
-            {/* PANEL 2: PRATINJAU LEMBAR HASIL CETAK A4 (ALWAYS MOUNTED!)     */}
+            {/* PANEL 2: PRATINJAU LEMBAR HASIL CETAK (ALWAYS MOUNTED!)         */}
             {/* ============================================================== */}
             <div
               className={`flex flex-col bg-slate-950 relative overflow-hidden min-h-0 ${
@@ -5709,6 +5507,8 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
                     ? 'Northing & Easting (mN/mE)'
                     : coordDisplayMode === 'GEO'
                     ? 'Lat / Long (DMS)'
+                    : coordDisplayMode === 'GEO_DD'
+                    ? 'Lat / Long (Desimal DD)'
                     : coordDisplayMode === 'BOTH'
                     ? 'UTM + Lat/Long'
                     : 'Tanpa Lat/Long & Easting/Northing'}
@@ -5826,65 +5626,54 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
                 </span>
               </div>
 
-              {/* A. Pengaturan Kertas (A4 / A3) & Orientasi */}
+              {/* A. Pengaturan Kertas (Dropdown A4, F4, A3) & Orientasi */}
               <div className="flex flex-col gap-1.5">
                 <label className="text-[11px] font-bold text-slate-200 flex items-center justify-between">
-                  <span>Kertas (A4 / A3) &amp; Orientasi:</span>
+                  <span>Ukuran Kertas &amp; Orientasi:</span>
                   <span className="text-[10px] text-slate-400 font-mono">
                     {coverage.paperWidthMm}×{coverage.paperHeightMm} mm
                   </span>
                 </label>
-                <div className="grid grid-cols-2 gap-1.5 font-semibold">
-                  <button
-                    type="button"
-                    data-testid="print-paper-a4-btn"
-                    onClick={() => setPaperSize('A4')}
-                    className={`py-1.5 px-2 rounded-lg border text-center transition-all ${
-                      paperSize === 'A4'
-                        ? 'bg-amber-600 text-white border-amber-400 shadow-md'
-                        : 'bg-slate-900 text-slate-300 border-slate-800 hover:bg-slate-800'
-                    }`}
-                  >
-                    Kertas A4 (297×210)
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="print-paper-a3-btn"
-                    onClick={() => setPaperSize('A3')}
-                    className={`py-1.5 px-2 rounded-lg border text-center transition-all ${
-                      paperSize === 'A3'
-                        ? 'bg-amber-600 text-white border-amber-400 shadow-md'
-                        : 'bg-slate-900 text-slate-300 border-slate-800 hover:bg-slate-800'
-                    }`}
-                  >
-                    Kertas A3 (420×297)
-                  </button>
-                </div>
 
-                <div className="grid grid-cols-2 gap-1.5 font-semibold">
-                  <button
-                    type="button"
-                    onClick={() => setOrientation('landscape')}
-                    className={`py-1.5 px-2 rounded-lg border text-center transition-all ${
-                      orientation === 'landscape'
-                        ? 'bg-blue-600 text-white border-blue-400'
-                        : 'bg-slate-900 text-slate-300 border-slate-800 hover:bg-slate-800'
-                    }`}
-                  >
-                    Landscape ({paperSize === 'A3' ? '420×297' : '297×210'})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setOrientation('portrait')}
-                    className={`py-1.5 px-2 rounded-lg border text-center transition-all ${
-                      orientation === 'portrait'
-                        ? 'bg-blue-600 text-white border-blue-400'
-                        : 'bg-slate-900 text-slate-300 border-slate-800 hover:bg-slate-800'
-                    }`}
-                  >
-                    Portrait ({paperSize === 'A3' ? '297×420' : '210×297'})
-                  </button>
-                </div>
+                {(() => {
+                  const landDims = getPaperDimensionsMm(paperSize, 'landscape');
+                  const portDims = getPaperDimensionsMm(paperSize, 'portrait');
+                  return (
+                    <div className="flex flex-nowrap items-center gap-1.5 font-semibold">
+                      <PaperSizeDropdown
+                        value={paperSize}
+                        isProActive={isProActiveSync()}
+                        triggerTestId="print-paper-dropdown-btn"
+                        optionTestIdPrefix="print-paper-option"
+                        onSelect={handleSelectPaperSize}
+                      />
+                      <div className="flex-1 min-w-0 grid grid-cols-2 gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setOrientation('landscape')}
+                          className={`py-1 px-1.5 rounded-lg border text-center transition-all truncate text-[10.5px] ${
+                            orientation === 'landscape'
+                              ? 'bg-blue-600 text-white border-blue-400'
+                              : 'bg-slate-900 text-slate-300 border-slate-800 hover:bg-slate-800'
+                          }`}
+                        >
+                          Landscape ({landDims.paperWidthMm}×{landDims.paperHeightMm})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setOrientation('portrait')}
+                          className={`py-1 px-1.5 rounded-lg border text-center transition-all truncate text-[10.5px] ${
+                            orientation === 'portrait'
+                              ? 'bg-blue-600 text-white border-blue-400'
+                              : 'bg-slate-900 text-slate-300 border-slate-800 hover:bg-slate-800'
+                          }`}
+                        >
+                          Portrait ({portDims.paperWidthMm}×{portDims.paperHeightMm})
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* B. Pengaturan Skala Baku (1:10.000, 1:25.000, 1:50.000) */}
@@ -5914,7 +5703,7 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
                 </div>
               </div>
 
-              {/* C. Pengaturan Koordinat (Layar & Cetak) — Responsive 2-Col Grid */}
+              {/* C. Pengaturan Koordinat (Layar & Cetak) */}
               <div
                 data-testid="modal-coord-selector"
                 className="flex flex-col gap-1.5 pt-1.5 border-t border-slate-800/80"
@@ -5951,7 +5740,21 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
                     }`}
                   >
                     <Compass className="w-3.5 h-3.5 shrink-0" />
-                    <span>Geografis</span>
+                    <span>Geografis (DMS)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="modal-coord-geo-dd-btn"
+                    onClick={() => setCoordDisplayMode('GEO_DD')}
+                    className={`py-1.5 px-2 rounded-lg border flex items-center justify-center gap-1.5 transition-all ${
+                      coordDisplayMode === 'GEO_DD'
+                        ? 'bg-cyan-600 text-white border-cyan-400 shadow-sm'
+                        : 'bg-slate-900 text-slate-300 border-slate-800 hover:bg-slate-800'
+                    }`}
+                  >
+                    <Globe className="w-3.5 h-3.5 shrink-0" />
+                    <span>Desimal (DD)</span>
                   </button>
 
                   <button
@@ -5972,7 +5775,7 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
                     type="button"
                     data-testid="modal-coord-none-btn"
                     onClick={() => setCoordDisplayMode('NONE')}
-                    className={`py-1.5 px-2 rounded-lg border flex items-center justify-center gap-1.5 transition-all ${
+                    className={`col-span-2 py-1.5 px-2 rounded-lg border flex items-center justify-center gap-1.5 transition-all ${
                       coordDisplayMode === 'NONE'
                         ? 'bg-rose-600 text-white border-rose-400 shadow-sm'
                         : 'bg-slate-900 text-slate-300 border-slate-800 hover:bg-slate-800'
@@ -6616,6 +6419,9 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
                   {formatAngleDms(gridConvergenceInfo.gmAngleAbsDeg, 0)}{' '}
                   {gridConvergenceInfo.gmAngleDeg >= 0 ? 'Timur (E)' : 'Barat (W)'}
                 </div>
+                <div className="text-slate-400 text-[9.5px]">
+                  • Model Magnetik: WMM-2025 (Ref: {formatPrintLegendDateIso()})
+                </div>
               </div>
 
               <div className="text-[10px] text-slate-300 leading-snug bg-slate-900/75 p-2 rounded-lg border border-slate-800 space-y-1">
@@ -6639,6 +6445,106 @@ export const MapCropPrintModal: React.FC<MapCropPrintModalProps> = ({
           </div>
         </div>
       </div>
+      {viewerExportInfo &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Pratinjau ${viewerExportInfo.filename}`}
+            data-testid="print-export-viewer-modal"
+            className="fixed inset-0 z-[1300] bg-slate-950/95 flex flex-col p-3 sm:p-5 text-slate-100"
+          >
+            <div className="flex items-center justify-between gap-3 px-3 py-2 bg-slate-900 border border-slate-700 rounded-t-xl">
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-extrabold text-emerald-400 uppercase tracking-wide">
+                  Pratinjau Hasil {viewerExportInfo.kind}
+                </div>
+                <div className="text-[11px] font-mono text-slate-200 truncate">
+                  {viewerExportInfo.filename} ({viewerExportInfo.sizeLabel})
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void shareSavedExportFile({
+                      filename: viewerExportInfo.filename,
+                      blob: viewerExportInfo.blob,
+                      mimeType: viewerExportInfo.mimeType,
+                      nativeUri: viewerExportInfo.nativeUri,
+                      blobUrl: viewerExportInfo.blobUrl,
+                    });
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>Bagikan</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="print-export-viewer-close-btn"
+                  aria-label="Tutup pratinjau file"
+                  onClick={closeViewerModal}
+                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 bg-slate-900/95 border-x border-b border-slate-700 rounded-b-xl overflow-auto flex items-center justify-center p-3">
+              {viewerExportInfo.kind === 'PNG' || viewerExportInfo.kind === 'JPG' ? (
+                viewerExportInfo.blobUrl ? (
+                  <img
+                    src={viewerExportInfo.blobUrl}
+                    alt={viewerExportInfo.filename}
+                    className="max-w-full max-h-full object-contain rounded shadow-2xl bg-white"
+                  />
+                ) : (
+                  <div className="text-xs text-slate-300">
+                    Pratinjau gambar tidak tersedia.
+                  </div>
+                )
+              ) : (
+                <div className="w-full h-full flex flex-col items-center justify-center">
+                  {viewerLoading && (
+                    <div className="flex items-center gap-2 text-xs text-amber-300 mb-2">
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Memuat pratinjau GeoPDF...</span>
+                    </div>
+                  )}
+                  {viewerError ? (
+                    <div className="max-w-md text-center text-xs text-amber-200 bg-slate-800/80 border border-amber-500/40 rounded-lg p-3">
+                      {viewerError}
+                    </div>
+                  ) : (
+                    <canvas
+                      ref={viewerPdfCanvasRef}
+                      data-pdf-ready={!viewerLoading ? 'true' : 'false'}
+                      className={
+                        viewerLoading
+                          ? 'hidden'
+                          : 'max-w-full max-h-full object-contain rounded shadow-2xl bg-white'
+                      }
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
+      <ProUpgradeModal
+        isOpen={isPrintPaperProModalOpen}
+        onClose={() => setIsPrintPaperProModalOpen(false)}
+        onOpenLicenseModal={() => {
+          setIsPrintPaperProModalOpen(false);
+          onClose();
+          openLicenseSettingsPanel();
+        }}
+        title="Ukuran Kertas PRO Diperlukan"
+        message="Mode FREE mengizinkan ukuran kertas A4 dan F4 / Folio (hingga 300 DPI). Ukuran kertas A3 dan ukuran lebih besar lainnya tersedia pada lisensi PRO."
+      />
     </div>
   );
 };

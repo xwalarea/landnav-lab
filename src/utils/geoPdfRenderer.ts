@@ -1826,5 +1826,66 @@ export async function autoDetectAndProcessMapUpload(
   };
 }
 
+/**
+ * Renders the first page of a GeoPDF Blob onto a target `<canvas>` element
+ * for the in-app "Lihat" preview viewer modal (without calling `window.open`).
+ */
+export async function renderPdfBlobPreviewToCanvas(
+  pdfBlob: Blob,
+  canvas: HTMLCanvasElement,
+  maxWidthPx: number = 1400
+): Promise<{ width: number; height: number; numPages: number }> {
+  const arrayBuffer = await pdfBlob.arrayBuffer();
+  const rawBytes = new Uint8Array(arrayBuffer);
+  pdfjsLib.GlobalWorkerOptions.workerSrc = getExplicitPdfWorkerSrc();
+
+  const loadingTask = pdfjsLib.getDocument({
+    data: rawBytes.slice(0),
+    cMapPacked: true,
+  });
+  const pdfDoc = await loadingTask.promise;
+
+  try {
+    const page = await pdfDoc.getPage(1);
+    const baseViewport = page.getViewport({ scale: 1.0 });
+    const targetScale = Math.min(
+      2.5,
+      Math.max(1.0, maxWidthPx / Math.max(1, baseViewport.width))
+    );
+    const viewport = page.getViewport({ scale: targetScale });
+    const w = Math.max(1, Math.round(viewport.width));
+    const h = Math.max(1, Math.round(viewport.height));
+
+    canvas.width = w;
+    canvas.height = h;
+
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) {
+      throw new Error('Gagal menginisialisasi kanvas pratinjau PDF.');
+    }
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, w, h);
+
+    await (page.render as any)({
+      canvasContext: ctx,
+      viewport,
+      canvas,
+      intent: 'display',
+    }).promise;
+
+    return {
+      width: w,
+      height: h,
+      numPages: pdfDoc.numPages,
+    };
+  } finally {
+    await pdfDoc.cleanup();
+    await loadingTask.destroy();
+  }
+}
+
 
 

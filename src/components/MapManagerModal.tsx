@@ -135,6 +135,11 @@ import {
   formatOfflineTilePackSizeMb,
   clearOfflinePackTileImageCache,
 } from '../utils/offlineTileLayer';
+import {
+  canAddRasterOverlayMap,
+  openLicenseSettingsPanel,
+} from '../services/licenseService';
+import { ProUpgradeModal } from './LicenseModal';
 
 const KMZ_PREVIEW_WIDTH = 440;
 const KMZ_PREVIEW_HEIGHT = 260;
@@ -236,6 +241,7 @@ export const MapManagerModal: React.FC<MapManagerModalProps> = ({
   const [naturalRasterDim, setNaturalRasterDim] = useState<{ w: number; h: number } | null>(null);
   const [renderDpi, setRenderDpi] = useState<number>(() => resolveDefaultRasterImportDpi());
   const [isImportingMobileKml, setIsImportingMobileKml] = useState<boolean>(false);
+  const [isProLimitModalOpen, setIsProLimitModalOpen] = useState<boolean>(false);
 
   // Desktop-Only "Export Online Map to KMZ" BBox & Tactical Footprint State (Scaleless Digital Format)
   const [kmzExportName, setKmzExportName] = useState<string>('Ekspor Taktis Peta Online (KMZ)');
@@ -559,7 +565,7 @@ export const MapManagerModal: React.FC<MapManagerModalProps> = ({
         const mime = entry.type === 'geotiff' ? 'image/tiff' : 'application/pdf';
         const fileName = entry.fileName || `${entry.name}${ext}`;
         const fileObj = new File([bytes.slice().buffer as ArrayBuffer], fileName, { type: mime });
-        await handleProcessFile(fileObj);
+        await handleProcessFile(fileObj, undefined, { existingEntryId: entry.id });
         onFlyToBounds?.(entry.bounds, 14);
       }
     } catch (err: any) {
@@ -619,9 +625,23 @@ export const MapManagerModal: React.FC<MapManagerModalProps> = ({
     result: GeoPdfExtractionResult,
     cleanTitle: string,
     subtitle: string,
-    zoneLabel: string
+    zoneLabel: string,
+    existingEntryId?: string
   ) => {
-    const newMapId = `custom-map-${Date.now()}`;
+    const offlineIds = offlineTilePacks.map((p) => p.id);
+    if (
+      !existingEntryId &&
+      !canAddRasterOverlayMap({ extraOfflineTilePackIds: offlineIds })
+    ) {
+      if (result.imageSrc?.startsWith('blob:')) {
+        revokeBlobUrlSafely(result.imageSrc);
+      }
+      setUploadPreview(null);
+      setIsProLimitModalOpen(true);
+      return;
+    }
+
+    const newMapId = existingEntryId || `custom-map-${Date.now()}`;
     const dimensions = { w: result.width, h: result.height };
     const newCustomMap: MapCatalogItem = {
       id: newMapId,
@@ -679,7 +699,11 @@ export const MapManagerModal: React.FC<MapManagerModalProps> = ({
     }, 450);
   };
 
-  const handleProcessFile = async (file: File, overrideDpi?: number) => {
+  const handleProcessFile = async (
+    file: File,
+    overrideDpi?: number,
+    options?: { existingEntryId?: string }
+  ) => {
     const dpiToUse = overrideDpi ?? renderDpi;
     setUploadFile(file);
     setUploadStatus(null);
@@ -689,6 +713,18 @@ export const MapManagerModal: React.FC<MapManagerModalProps> = ({
     setUncalibratedWarningData(null);
 
     const name = file.name.toLowerCase();
+    const isPdfOrTiff = name.endsWith('.pdf') || name.endsWith('.tif') || name.endsWith('.tiff');
+    if (
+      isPdfOrTiff &&
+      !options?.existingEntryId &&
+      !canAddRasterOverlayMap({
+        extraOfflineTilePackIds: offlineTilePacks.map((p) => p.id),
+      })
+    ) {
+      setIsProLimitModalOpen(true);
+      return;
+    }
+
     const cleanTitle = file.name.replace(/\.[^/.]+$/, '').replace(/_/g, ' ');
     setUploadTitle(cleanTitle);
 
@@ -709,7 +745,14 @@ export const MapManagerModal: React.FC<MapManagerModalProps> = ({
           setUploadPreview(result.imageSrc);
           setUploadSubtitle(subtitle);
           setUploadZone(zoneLabel);
-          saveAndActivateGeoreferencedRaster(file, result, cleanTitle, subtitle, zoneLabel);
+          saveAndActivateGeoreferencedRaster(
+            file,
+            result,
+            cleanTitle,
+            subtitle,
+            zoneLabel,
+            options?.existingEntryId
+          );
         } else {
           // HALT UPLOAD: Lacks georeferencing metadata
           setUploadPreview(null);
@@ -750,7 +793,14 @@ export const MapManagerModal: React.FC<MapManagerModalProps> = ({
           setUploadPreview(result.imageSrc);
           setUploadSubtitle(subtitle);
           setUploadZone(zoneLabel);
-          saveAndActivateGeoreferencedRaster(file, result, cleanTitle, subtitle, zoneLabel);
+          saveAndActivateGeoreferencedRaster(
+            file,
+            result,
+            cleanTitle,
+            subtitle,
+            zoneLabel,
+            options?.existingEntryId
+          );
         } else {
           // HALT UPLOAD: Lacks GeoTIFF metadata
           setUploadPreview(null);
@@ -1842,12 +1892,16 @@ export const MapManagerModal: React.FC<MapManagerModalProps> = ({
               {/* Active Map Banner */}
               <div className="p-4 rounded-xl bg-gradient-to-r from-slate-900 via-slate-900/90 to-amber-950/30 border border-amber-500/40 shadow-lg flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
                 <div className="flex items-center gap-3">
-                  <div className="relative w-16 h-16 rounded-lg overflow-hidden border border-amber-400/50 shrink-0 shadow-md">
-                    <img
-                      src={activeMap.thumbnailSrc}
-                      alt={activeMap.title}
-                      className="w-full h-full object-cover"
-                    />
+                  <div className="relative w-16 h-16 rounded-lg overflow-hidden border border-amber-400/50 shrink-0 shadow-md bg-slate-950 flex items-center justify-center">
+                    {(activeMap.thumbnailSrc || activeMap.imageSrc)?.trim() ? (
+                      <img
+                        src={(activeMap.thumbnailSrc || activeMap.imageSrc).trim()}
+                        alt={activeMap.title}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <Globe className="w-6 h-6 text-emerald-400" />
+                    )}
                     <div className="absolute top-1 left-1 px-1 py-0.2 bg-emerald-600 rounded text-[8px] font-bold text-white shadow">
                       AKTIF
                     </div>
@@ -2002,15 +2056,22 @@ export const MapManagerModal: React.FC<MapManagerModalProps> = ({
                             </div>
 
                             <div className="flex gap-3">
-                              <div className="w-20 h-20 rounded-lg overflow-hidden border border-slate-700 bg-slate-950 shrink-0">
-                                <img
-                                  src={
-                                    entry.thumbnailDataUrl ||
-                                    buildDefaultCatalogThumbnailDataUrl(entry.type, entry.name)
-                                  }
-                                  alt={entry.name}
-                                  className="w-full h-full object-cover"
-                                />
+                              <div className="w-20 h-20 rounded-lg overflow-hidden border border-slate-700 bg-slate-950 shrink-0 flex items-center justify-center">
+                                {(
+                                  entry.thumbnailDataUrl ||
+                                  buildDefaultCatalogThumbnailDataUrl(entry.type, entry.name)
+                                )?.trim() ? (
+                                  <img
+                                    src={(
+                                      entry.thumbnailDataUrl ||
+                                      buildDefaultCatalogThumbnailDataUrl(entry.type, entry.name)
+                                    ).trim()}
+                                    alt={entry.name}
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <MapIcon className="w-6 h-6 text-slate-500" />
+                                )}
                               </div>
                               <div className="flex-1 min-w-0">
                                 <div className="flex items-center justify-between gap-2">
@@ -2180,18 +2241,22 @@ export const MapManagerModal: React.FC<MapManagerModalProps> = ({
 
                         {/* Thumbnail & Title */}
                         <div className="flex gap-3">
-                          <div className="relative w-24 h-24 rounded-lg overflow-hidden border border-slate-700 shrink-0 bg-slate-950">
-                            <img
-                              src={mapItem.thumbnailSrc || mapItem.imageSrc}
-                              alt={mapItem.title}
-                              onError={() => {
-                                if (mapItem.isCustom) {
-                                  markMapImageBroken(mapItem.id, mapItem.imageSrc);
-                                  setCustomMaps(getStoredCustomMaps());
-                                }
-                              }}
-                              className="w-full h-full object-cover transition-transform hover:scale-110"
-                            />
+                          <div className="relative w-24 h-24 rounded-lg overflow-hidden border border-slate-700 shrink-0 bg-slate-950 flex items-center justify-center">
+                            {(mapItem.thumbnailSrc || mapItem.imageSrc)?.trim() ? (
+                              <img
+                                src={(mapItem.thumbnailSrc || mapItem.imageSrc).trim()}
+                                alt={mapItem.title}
+                                onError={() => {
+                                  if (mapItem.isCustom) {
+                                    markMapImageBroken(mapItem.id, mapItem.imageSrc);
+                                    setCustomMaps(getStoredCustomMaps());
+                                  }
+                                }}
+                                className="w-full h-full object-cover transition-transform hover:scale-110"
+                              />
+                            ) : (
+                              <MapIcon className="w-7 h-7 text-slate-500" />
+                            )}
                           </div>
 
                           <div className="flex-1 min-w-0">
@@ -3332,6 +3397,17 @@ export const MapManagerModal: React.FC<MapManagerModalProps> = ({
           </div>
         </div>
       )}
+
+      <ProUpgradeModal
+        isOpen={isProLimitModalOpen}
+        onClose={() => setIsProLimitModalOpen(false)}
+        onOpenLicenseModal={() => {
+          setIsProLimitModalOpen(false);
+          openLicenseSettingsPanel();
+        }}
+        title="Batas Peta Raster & GeoPDF Mode FREE (PRO)"
+        message="Mode FREE dibatasi maksimal 3 peta pada daftar 1. PETA RASTER (OVERLAY) (termasuk GeoPDF Tergeoreferensi & raster). Hapus salah satu peta atau aktifkan lisensi PRO di Pengaturan → Lisensi Aplikasi untuk menambah lebih banyak peta."
+      />
     </div>
   );
 };

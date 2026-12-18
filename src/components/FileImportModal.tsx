@@ -26,6 +26,11 @@ import {
 import { evaluateMapAutoDetectRouting } from '../utils/geo';
 import { saveCustomMap, revokeBlobUrlSafely } from '../data/mapCatalog';
 import { PendingRectifyRasterData } from './RectifyModal';
+import {
+  canAddRasterOverlayMap,
+  openLicenseSettingsPanel,
+} from '../services/licenseService';
+import { ProUpgradeModal } from './LicenseModal';
 
 interface FileImportModalProps {
   isOpen: boolean;
@@ -62,6 +67,7 @@ export const FileImportModal: React.FC<FileImportModalProps> = ({
     null
   );
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isProLimitModalOpen, setIsProLimitModalOpen] = useState(false);
 
   if (!isOpen) return null;
 
@@ -208,6 +214,10 @@ export const FileImportModal: React.FC<FileImportModalProps> = ({
       }
 
       if (isRasterOrPdfExt) {
+        if (!canAddRasterOverlayMap()) {
+          setIsProLimitModalOpen(true);
+          return;
+        }
         setStatusMessage(`Auto-Detect: Memeriksa format & metadata geospasial "${file.name}"...`);
         const processed = await autoDetectAndProcessMapUpload(file, importDpi, (msg) =>
           setStatusMessage(msg)
@@ -215,6 +225,13 @@ export const FileImportModal: React.FC<FileImportModalProps> = ({
 
         // CASE A: Georeferenced (GeoTIFF or GeoPDF with valid spatial coordinates) -> Load directly to Main Map!
         if (processed.routing.isGeoreferenced && processed.routing.routingTarget === 'main_map') {
+          if (!canAddRasterOverlayMap()) {
+            if (processed.imageSrc?.startsWith('blob:')) {
+              revokeBlobUrlSafely(processed.imageSrc);
+            }
+            setIsProLimitModalOpen(true);
+            return;
+          }
           const newMapId = `${processed.routing.fileType}-${Date.now()}`;
           const newCustomMap: MapCatalogItem = {
             id: newMapId,
@@ -548,6 +565,18 @@ export const FileImportModal: React.FC<FileImportModalProps> = ({
           )}
         </div>
       </div>
+
+      <ProUpgradeModal
+        isOpen={isProLimitModalOpen}
+        onClose={() => setIsProLimitModalOpen(false)}
+        onOpenLicenseModal={() => {
+          setIsProLimitModalOpen(false);
+          onClose();
+          openLicenseSettingsPanel();
+        }}
+        title="Batas Peta Raster & GeoPDF Mode FREE (PRO)"
+        message="Mode FREE dibatasi maksimal 3 peta pada daftar 1. PETA RASTER (OVERLAY) (termasuk GeoPDF Tergeoreferensi & raster). Hapus salah satu peta atau aktifkan lisensi PRO di Pengaturan → Lisensi Aplikasi untuk menambah lebih banyak peta."
+      />
     </div>
   );
 };

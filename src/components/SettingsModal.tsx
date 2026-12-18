@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import {
   X,
   Settings,
@@ -20,7 +21,17 @@ import {
   ChevronUp,
   SlidersHorizontal,
   Layers,
+  Crown,
+  Key,
+  ShieldCheck,
+  Sparkles,
 } from 'lucide-react';
+import {
+  useLicenseStatus,
+  activateOfflineLicense,
+  deactivateToFreeMode,
+  setDevAccessStorage,
+} from '../services/licenseService';
 import {
   useSettings,
   AppLanguage,
@@ -61,6 +72,7 @@ export interface SettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
   onClearInMemoryTileCache?: () => void;
+  initialFocusSection?: 'license' | null;
 }
 
 export function formatAppVersionBadge(rawVersion: string): string {
@@ -81,9 +93,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   onClose,
   onClearInMemoryTileCache,
+  initialFocusSection = null,
 }) => {
   const { settings, updateSettings, t } = useSettings();
   const isId = settings.language === 'id';
+  const { isProActive, isDevAccessEnabled } = useLicenseStatus();
+
+  const licenseSectionRef = useRef<HTMLElement | null>(null);
+  const [licenseCodeInput, setLicenseCodeInput] = useState<string>('');
+  const [licenseFeedback, setLicenseFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [licenseDevTapCount, setLicenseDevTapCount] = useState<number>(0);
+  const [isDevButtonRevealed, setIsDevButtonRevealed] = useState<boolean>(false);
 
   const [storageEstimate, setStorageEstimate] = useState<OfflineStorageEstimate | null>(null);
   const [isEstimatingStorage, setIsEstimatingStorage] = useState(false);
@@ -134,13 +154,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setConfirmClearStep(false);
       setClearCacheStatusMsg(null);
       setCalibratedFeedbackMsg(null);
+      setLicenseFeedback(null);
+      setLicenseDevTapCount(0);
+      setIsDevButtonRevealed(isDevAccessEnabled);
       setCompassState(loadCompassCalibrationState());
       setVectorLabels(loadVectorLabelVisibilitySettings());
       void refreshStorageEstimate();
+      if (initialFocusSection === 'license') {
+        const timer = window.setTimeout(() => {
+          licenseSectionRef.current?.scrollIntoView({
+            behavior: 'smooth',
+            block: 'start',
+          });
+        }, 60);
+        return () => window.clearTimeout(timer);
+      }
     } else {
       setIsCalibrateGuideOpen(false);
     }
-  }, [isOpen, refreshStorageEstimate]);
+  }, [isOpen, refreshStorageEstimate, initialFocusSection, isDevAccessEnabled]);
 
   // Safe live compass sensor listener active ONLY while Settings modal is open
   useEffect(() => {
@@ -248,6 +280,58 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     );
   }, [compassStatus, isId]);
 
+  const handleActivateOfflineLicense = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      const result = activateOfflineLicense(licenseCodeInput);
+      setLicenseFeedback({ ok: result.ok, text: result.message });
+      if (result.ok) {
+        setLicenseCodeInput('');
+      }
+    },
+    [licenseCodeInput]
+  );
+
+  const handleSwitchToFreeMode = useCallback(() => {
+    deactivateToFreeMode();
+    setIsDevButtonRevealed(false);
+    setLicenseDevTapCount(0);
+    setLicenseFeedback({
+      ok: true,
+      text: isId
+        ? 'Berhasil beralih ke Mode FREE (lisensi dinonaktifkan).'
+        : 'Switched to FREE Mode (license deactivated).',
+    });
+  }, [isId]);
+
+  const handleActivateDeveloperPro = useCallback(() => {
+    setDevAccessStorage(true);
+    setIsDevButtonRevealed(true);
+    setLicenseFeedback({
+      ok: true,
+      text: isId
+        ? 'Akses Pengembang (PRO) diaktifkan dan tersimpan secara lokal.'
+        : 'Developer Access (PRO) enabled and persisted locally.',
+    });
+  }, [isId]);
+
+  const handleLicenseStatusVersionTap = useCallback(() => {
+    setLicenseDevTapCount((prev) => {
+      const next = prev + 1;
+      if (next >= 5) {
+        setIsDevButtonRevealed(true);
+        setLicenseFeedback({
+          ok: true,
+          text: isId
+            ? 'Opsi akses pengembang lokal terbuka di bawah.'
+            : 'Local developer access button unlocked below.',
+        });
+        return 0;
+      }
+      return next;
+    });
+  }, [isId]);
+
   const handleConfirmClearCaches = useCallback(async () => {
     setIsClearingCache(true);
     setClearCacheStatusMsg(null);
@@ -290,11 +374,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'ultra_saver', label: t('recordingProfileUltraSaver') },
   ];
 
-  return (
+  const modalContent = (
     <div
       data-testid="settings-modal-backdrop"
       onClick={onClose}
-      className="fixed inset-0 z-[1350] bg-black/60 flex items-center justify-center p-0 sm:p-4 animate-in fade-in duration-150"
+      className="fixed inset-0 z-[1500] bg-black/60 flex items-center justify-center p-0 sm:p-4 animate-in fade-in duration-150"
     >
       <div
         role="dialog"
@@ -1034,6 +1118,158 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </section>
 
+          {/* DEDICATED APPLICATION LICENSE SECTION: LISENSI APLIKASI (FREE / PRO) */}
+          <section
+            ref={licenseSectionRef}
+            data-testid="settings-section-license"
+            className="space-y-3 bg-neutral-950/75 border border-amber-500/35 rounded-xl p-3.5"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-neutral-800/80 pb-2">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
+                <Crown className="w-3.5 h-3.5 shrink-0" />
+                <span data-testid="settings-license-section-title">
+                  {isId ? 'LISENSI APLIKASI (FREE / PRO)' : 'APPLICATION LICENSE (FREE / PRO)'}
+                </span>
+              </span>
+              <span
+                data-testid="settings-license-status-badge"
+                className={`px-2 py-0.5 rounded-full border font-mono text-[10.5px] font-extrabold uppercase shrink-0 ${
+                  isProActive
+                    ? 'bg-amber-500/20 border-amber-400/70 text-amber-300'
+                    : 'bg-emerald-950/80 border-emerald-700/70 text-emerald-300'
+                }`}
+              >
+                {isProActive ? 'PRO' : 'FREE'}
+              </span>
+            </div>
+
+            {/* Active License Status Card */}
+            <div
+              className={`p-3 rounded-xl border flex items-start gap-2.5 ${
+                isProActive
+                  ? 'bg-amber-950/35 border-amber-600/45 text-amber-100'
+                  : 'bg-neutral-900/90 border-neutral-800 text-neutral-200'
+              }`}
+            >
+              {isProActive ? (
+                <Crown className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              ) : (
+                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              )}
+              <div className="space-y-1 min-w-0">
+                <div className="text-xs font-bold">
+                  {isId ? 'Status Aktif:' : 'Active Status:'}{' '}
+                  <span className={isProActive ? 'text-amber-300' : 'text-emerald-400'}>
+                    {isProActive ? 'PRO' : 'FREE'}
+                  </span>
+                  {isDevAccessEnabled && (
+                    <span className="ml-1.5 text-[10px] font-mono text-sky-300">
+                      ({isId ? 'Akses Pengembang' : 'Developer'})
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-neutral-400 leading-snug">
+                  {isProActive
+                    ? isId
+                      ? 'Seluruh fitur PRO aktif tanpa batas (foto dokumentasi waypoint tanpa batas & georeferensi peta raster tanpa batas).'
+                      : 'All PRO features unlocked (unlimited waypoint photos & unlimited raster georeferencing).'
+                    : isId
+                    ? 'Peta RBI/OpenTopo, koordinat UTM, Trail, GeoPDF A4 hingga 300 DPI & unduhan peta offline aktif. Batas FREE: maks. 1 foto per Waypoint & 3 peta raster georeferensi.'
+                    : 'RBI/OpenTopo maps, UTM coords, Trail routing, A4 GeoPDF up to 300 DPI & offline map packs active. FREE limit: max 1 photo per Waypoint & 3 georeferenced rasters.'}
+                </p>
+              </div>
+            </div>
+
+            {/* Offline License Code Input + Activate Button */}
+            <form onSubmit={handleActivateOfflineLicense} className="space-y-2">
+              <label
+                htmlFor="settings-license-code-input"
+                className="block text-[11px] font-semibold text-neutral-300"
+              >
+                {isId ? 'Kode Lisensi Offline (PRO)' : 'Offline License Code (PRO)'}
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  id="settings-license-code-input"
+                  type="text"
+                  data-testid="settings-license-code-input"
+                  value={licenseCodeInput}
+                  onChange={(e) => setLicenseCodeInput(e.target.value)}
+                  placeholder={isId ? 'Tempel kode lisensi offline...' : 'Paste offline license code...'}
+                  className="flex-1 px-3 py-2 rounded-xl bg-neutral-900 border border-neutral-700 text-xs font-mono text-white placeholder:text-neutral-500 focus:outline-none focus:border-amber-500"
+                />
+                <button
+                  type="submit"
+                  data-testid="settings-license-activate-btn"
+                  className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                >
+                  <Key className="w-3.5 h-3.5 shrink-0" />
+                  <span>Aktifkan Lisensi</span>
+                </button>
+              </div>
+            </form>
+
+            {/* Quick FREE Switch & Tap-Unlocked Local Developer Access */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                data-testid="settings-license-free-btn"
+                onClick={handleSwitchToFreeMode}
+                className="px-3 py-1.5 rounded-xl bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 text-neutral-200 text-[11px] font-bold transition-colors cursor-pointer"
+              >
+                Mode FREE (Nonaktifkan)
+              </button>
+
+              <button
+                type="button"
+                data-testid="settings-license-dev-tap-target"
+                onClick={handleLicenseStatusVersionTap}
+                className="text-[10.5px] font-mono text-neutral-400 hover:text-neutral-200 cursor-pointer select-none px-1.5 py-1 rounded"
+              >
+                Status: {isProActive ? 'PRO' : 'FREE'} •{' '}
+                {formatAppVersionBadge(
+                  typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '2.4.0'
+                )}
+              </button>
+            </div>
+
+            {(isDevButtonRevealed || isDevAccessEnabled) && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  data-testid="settings-license-dev-activate-btn"
+                  onClick={handleActivateDeveloperPro}
+                  className={`w-full py-2 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer border ${
+                    isDevAccessEnabled
+                      ? 'bg-emerald-700/90 hover:bg-emerald-600 border-emerald-500/70 text-white'
+                      : 'bg-sky-700 hover:bg-sky-600 border-sky-500/70 text-white'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  <span>Aktifkan Akses Pengembang (PRO)</span>
+                </button>
+              </div>
+            )}
+
+            {licenseFeedback && (
+              <div
+                data-testid="settings-license-feedback"
+                className={`p-2 rounded-lg border text-[11px] flex items-start gap-1.5 ${
+                  licenseFeedback.ok
+                    ? 'bg-emerald-950/50 border-emerald-600/50 text-emerald-300'
+                    : 'bg-rose-950/50 border-rose-600/50 text-rose-300'
+                }`}
+              >
+                {licenseFeedback.ok ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                )}
+                <span>{licenseFeedback.text}</span>
+              </div>
+            )}
+          </section>
+
           {/* SECTION 4: ABOUT, CREDITS & SPATIAL DATA ATTRIBUTIONS (TENTANG & LISENSI DATA) */}
           <section
             data-testid="settings-section-about"
@@ -1170,4 +1406,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       </div>
     </div>
   );
+
+  if (typeof document !== 'undefined' && document.body) {
+    return createPortal(modalContent, document.body);
+  }
+  return modalContent;
 };

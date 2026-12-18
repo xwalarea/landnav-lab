@@ -1,6 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { Capacitor } from '@capacitor/core';
-import { exportFileNative } from '../services/fileExportService';
+import { saveExportFile } from '../utils/exportStorage';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import {
@@ -77,6 +76,11 @@ import {
   resolveDefaultRasterImportDpi,
 } from '../utils/geoPdfRenderer';
 import { saveCustomMap, getAllMaps, revokeBlobUrlSafely } from '../data/mapCatalog';
+import {
+  canAddRasterOverlayMap,
+  openLicenseSettingsPanel,
+} from '../services/licenseService';
+import { ProUpgradeModal } from './LicenseModal';
 
 export interface PendingRectifyRasterData {
   fileName: string;
@@ -238,6 +242,7 @@ export const RectifyModal: React.FC<RectifyModalProps> = ({
   const [selectedGcpId, setSelectedGcpId] = useState<string | null>(null);
   const [isSaving300Dpi, setIsSaving300Dpi] = useState<boolean>(false);
   const [statusToast, setStatusToast] = useState<string | null>(null);
+  const [isProLimitModalOpen, setIsProLimitModalOpen] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -2042,28 +2047,29 @@ export const RectifyModal: React.FC<RectifyModalProps> = ({
     if (!affineModel) return;
     const content = generateWorldFileContent(affineModel);
     const filename = `${mapTitle.replace(/[^a-zA-Z0-9_-]/g, '_')}.tfw`;
-    if (Capacitor.isNativePlatform()) {
-      void exportFileNative(content, filename, 'text/plain;charset=utf-8')
-        .then((res) => setStatusToast(`✓ ${res.message}`))
-        .catch((err: any) =>
-          setStatusToast(`⚠ Gagal mengekspor World File: ${err?.message || 'Error'}`)
-        );
-      return;
-    }
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
-    setStatusToast('✓ World File (.TFW) berhasil diunduh.');
+    void saveExportFile({
+      data: content,
+      filename,
+      mimeType: 'text/plain;charset=utf-8',
+      subfolder: 'LANDNAV_LAB',
+    })
+      .then((res) => {
+        setStatusToast(`✓ World File (.TFW) tersimpan langsung: ${res.fullDisplayPath}`);
+      })
+      .catch((err: any) => {
+        setStatusToast(`⚠ Gagal mengekspor World File: ${err?.message || 'Error'}`);
+      });
   };
 
   // Save Rectified Map (300 DPI OffscreenCanvas)
   const handleSaveRectified300Dpi = async () => {
     if (!loadedImage || !affineModel || activeGcps.length < 3) {
       setStatusToast('⚠ Minimal 3 titik GCP aktif diperlukan sebelum menyimpan hasil Rectify 300 DPI.');
+      return;
+    }
+
+    if (!canAddRasterOverlayMap({ existingMapId: editingMap?.id ?? null })) {
+      setIsProLimitModalOpen(true);
       return;
     }
 
@@ -3240,6 +3246,17 @@ export const RectifyModal: React.FC<RectifyModalProps> = ({
         </div>
       </div>
     </div>
+
+    <ProUpgradeModal
+      isOpen={isProLimitModalOpen}
+      onClose={() => setIsProLimitModalOpen(false)}
+      onOpenLicenseModal={() => {
+        setIsProLimitModalOpen(false);
+        openLicenseSettingsPanel();
+      }}
+      title="Batas Peta Raster & GeoPDF Mode FREE (PRO)"
+      message="Mode FREE dibatasi maksimal 3 peta pada daftar 1. PETA RASTER (OVERLAY) (termasuk GeoPDF Tergeoreferensi & raster). Hapus salah satu peta atau aktifkan lisensi PRO di Pengaturan → Lisensi Aplikasi untuk menambah lebih banyak peta."
+    />
   </div>
 </div>
   );

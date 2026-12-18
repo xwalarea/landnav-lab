@@ -29,6 +29,7 @@ import {
 import { PWAInstallButton } from './PWAInstallButton';
 import { SettingsModal } from './SettingsModal';
 import { useSettings } from '../services/settingsService';
+import { OPEN_LICENSE_SETTINGS_EVENT } from '../services/licenseService';
 import { openTopoTileCache } from './TacticalMapCanvas';
 import { createGlobalOnlineBasemapItem, deleteCustomMap } from '../data/mapCatalog';
 import {
@@ -43,6 +44,7 @@ import {
   formatOfflineTilePackBadge,
   clearOfflinePackTileImageCache,
 } from '../utils/offlineTileLayer';
+import type { PrintPaperSize } from '../utils/printLayoutSpec';
 import {
   ActiveTool,
   MapLayerConfig,
@@ -106,10 +108,10 @@ interface HeaderProps {
   isMapLoaded?: boolean;
   onOpenOfflineManager?: () => void;
   isPrintModeActive?: boolean;
-  printPaperSize?: 'A4' | 'A3';
+  printPaperSize?: PrintPaperSize;
   printOrientation?: 'landscape' | 'portrait';
   onTogglePrintMode?: () => void;
-  onChangePrintPaperSize?: (size: 'A4' | 'A3') => void;
+  onChangePrintPaperSize?: (size: PrintPaperSize) => void;
   onChangePrintOrientation?: (orient: 'landscape' | 'portrait') => void;
   onlineCamera?: { centerLat: number; centerLon: number; zoom: number };
   isFlyingToCamera?: boolean;
@@ -188,6 +190,7 @@ export const Header: React.FC<HeaderProps> = ({
     'map' | 'layers' | 'more' | null
   >(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
+  const [settingsFocusSection, setSettingsFocusSection] = useState<'license' | null>(null);
   const [pendingDeleteMapId, setPendingDeleteMapId] = useState<string | null>(null);
   const [unifiedCatalogTick, setUnifiedCatalogTick] = useState<number>(0);
   const [offlineTilePacks, setOfflineTilePacks] = useState<OfflineTilePackMeta[]>([]);
@@ -253,8 +256,15 @@ export const Header: React.FC<HeaderProps> = ({
       }
     };
     window.addEventListener('landnav:android-back-check', onAndroidBackCheck);
+    const onOpenLicenseSettings = () => {
+      setOpenTabDropdown(null);
+      setSettingsFocusSection('license');
+      setIsSettingsOpen(true);
+    };
+    window.addEventListener(OPEN_LICENSE_SETTINGS_EVENT, onOpenLicenseSettings);
     return () => {
       window.removeEventListener('landnav:android-back-check', onAndroidBackCheck);
+      window.removeEventListener(OPEN_LICENSE_SETTINGS_EVENT, onOpenLicenseSettings);
     };
   }, [isSettingsOpen, openTabDropdown]);
 
@@ -1260,7 +1270,11 @@ export const Header: React.FC<HeaderProps> = ({
       {/* Gaia-Style Dark Settings Modal / Drawer */}
       <SettingsModal
         isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
+        onClose={() => {
+          setIsSettingsOpen(false);
+          setSettingsFocusSection(null);
+        }}
+        initialFocusSection={settingsFocusSection}
         onClearInMemoryTileCache={() => openTopoTileCache.clear()}
       />
 

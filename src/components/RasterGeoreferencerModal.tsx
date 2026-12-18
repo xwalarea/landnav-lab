@@ -27,7 +27,11 @@ import {
 } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import { Capacitor } from '@capacitor/core';
-import { exportFileNative } from '../services/fileExportService';
+import {
+  saveExportFile,
+  formatTimestampForFilename,
+  formatExportErrorWithMemoryHint,
+} from '../utils/exportStorage';
 import {
   GroundControlPoint,
   MapCatalogItem,
@@ -74,6 +78,11 @@ import {
   computeCappedRasterImportDimensions,
 } from '../utils/geoPdfRenderer';
 import { saveMapToUnifiedCatalog, formatCatalogSizeBytes } from '../utils/mapStorage';
+import {
+  canAddRasterOverlayMap,
+  openLicenseSettingsPanel,
+} from '../services/licenseService';
+import { ProUpgradeModal } from './LicenseModal';
 
 interface RasterGeoreferencerModalProps {
   isOpen: boolean;
@@ -112,7 +121,27 @@ export const RasterGeoreferencerModal: React.FC<RasterGeoreferencerModalProps> =
   const [imageDimensions, setImageDimensions] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [mapTitle, setMapTitle] = useState<string>('Peta Raster Tergeoreferensi');
   const [datum, setDatum] = useState<GeodeticDatum>(currentDatum);
-  const [autoSaveToCatalog, setAutoSaveToCatalog] = useState<boolean>(true);
+  const GEOREF_AUTOSAVE_KEY = 'landnav_georef_autosave_catalog_v1';
+  const [autoSaveToCatalog, setAutoSaveToCatalog] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || !window.localStorage) return true;
+    try {
+      const saved = window.localStorage.getItem(GEOREF_AUTOSAVE_KEY);
+      if (saved === null) return true;
+      return saved !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const handleToggleAutoSaveToCatalog = (checked: boolean) => {
+    setAutoSaveToCatalog(checked);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(GEOREF_AUTOSAVE_KEY, checked ? 'true' : 'false');
+      }
+    } catch {
+      // ignore
+    }
+  };
 
   // Automatic & Manual UTM Zone State
   const [autoDetectUtm, setAutoDetectUtm] = useState<boolean>(true);
@@ -210,6 +239,7 @@ export const RasterGeoreferencerModal: React.FC<RasterGeoreferencerModalProps> =
 
   // Status message
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [isProLimitModalOpen, setIsProLimitModalOpen] = useState<boolean>(false);
 
   // Load image object
   const [loadedImage, setLoadedImage] = useState<HTMLImageElement | null>(null);
@@ -2251,6 +2281,11 @@ export const RasterGeoreferencerModal: React.FC<RasterGeoreferencerModalProps> =
       return;
     }
 
+    if (!canAddRasterOverlayMap()) {
+      setIsProLimitModalOpen(true);
+      return;
+    }
+
     const intrinsic = resolveIntrinsicCanvasDimensions(
       loadedImage,
       imageDimensions.w,
@@ -2427,12 +2462,18 @@ export const RasterGeoreferencerModal: React.FC<RasterGeoreferencerModalProps> =
       });
 
       const offCanvas = document.createElement('canvas');
-      offCanvas.width = w;
-      offCanvas.height = h;
-      const offCtx = offCanvas.getContext('2d');
-      if (!offCtx) throw new Error('Gagal menyiapkan kanvas GeoPDF');
-      offCtx.drawImage(loadedImage, 0, 0, w, h);
-      const pngDataUrl = offCanvas.toDataURL('image/png');
+      let pngDataUrl = '';
+      try {
+        offCanvas.width = w;
+        offCanvas.height = h;
+        const offCtx = offCanvas.getContext('2d');
+        if (!offCtx) throw new Error('Gagal menyiapkan kanvas GeoPDF');
+        offCtx.drawImage(loadedImage, 0, 0, w, h);
+        pngDataUrl = offCanvas.toDataURL('image/png');
+      } finally {
+        offCanvas.width = 0;
+        offCanvas.height = 0;
+      }
 
       pdf.addImage(pngDataUrl, 'PNG', 0, 0, pageWidthPt, pageHeightPt, undefined, 'FAST');
 
@@ -2452,54 +2493,55 @@ export const RasterGeoreferencerModal: React.FC<RasterGeoreferencerModalProps> =
         geoPdfMeta
       );
 
-      const filename = `GeoPDF_${mapTitle.replace(/\s+/g, '_')}_UTM_${utmZone}${hemisphere}_${datum}.pdf`;
+      const now = new Date();
+      const uniqueTs = `${formatTimestampForFilename(now)}_${String(now.getMilliseconds()).padStart(3, '0')}`;
+      const filename = `GeoPDF_${mapTitle.replace(/\s+/g, '_')}_UTM_${utmZone}${hemisphere}_${datum}_${uniqueTs}.pdf`;
       const blob = new Blob([geoPdfBytes as unknown as BlobPart], { type: 'application/pdf' });
-      let nativeGeoPdfMessage = '';
-      if (Capacitor.isNativePlatform()) {
-        const nativeRes = await exportFileNative(blob, filename, 'application/pdf');
-        nativeGeoPdfMessage = nativeRes.message;
-      } else {
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.download = filename;
-        link.href = url;
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 10000);
-      }
+      const saveRes = await saveExportFile({
+        data: blob,
+        filename,
+        mimeType: 'application/pdf',
+        subfolder: 'LANDNAV_LAB',
+      });
 
       let catalogNotice = '';
       if (autoSaveToCatalog) {
-        const isSouth = hemisphere === 'S';
-        const ul = utmToLatLon(minE, maxN, utmZone, isSouth);
-        const lr = utmToLatLon(maxE, minN, utmZone, isSouth);
-        const catalogId = `georef-geopdf-${Date.now()}`;
-        void saveMapToUnifiedCatalog({
-          id: catalogId,
-          name: `${mapTitle.trim() || 'Peta Georeferensi'} (GeoPDF)`,
-          type: 'geopdf',
-          bounds: {
-            north: Math.max(ul.lat, lr.lat),
-            south: Math.min(ul.lat, lr.lat),
-            east: Math.max(ul.lon, lr.lon),
-            west: Math.min(ul.lon, lr.lon),
-          },
-          sizeBytes: geoPdfBytes.byteLength,
-          thumbnailDataUrl: pngDataUrl,
-          binaryData: geoPdfBytes,
-          fileName: filename,
-          mimeType: 'application/pdf',
-          autoSaveToCatalog: true,
-        });
-        catalogNotice = ` • Disimpan ke Manajemen & Katalog Peta (${formatCatalogSizeBytes(geoPdfBytes.byteLength)})`;
+        try {
+          const isSouth = hemisphere === 'S';
+          const ul = utmToLatLon(minE, maxN, utmZone, isSouth);
+          const lr = utmToLatLon(maxE, minN, utmZone, isSouth);
+          const catalogId = `georef-geopdf-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+          await saveMapToUnifiedCatalog({
+            id: catalogId,
+            name: `${mapTitle.trim() || 'Peta Georeferensi'} (GeoPDF)`,
+            type: 'geopdf',
+            bounds: {
+              north: Math.max(ul.lat, lr.lat),
+              south: Math.min(ul.lat, lr.lat),
+              east: Math.max(ul.lon, lr.lon),
+              west: Math.min(ul.lon, lr.lon),
+            },
+            sizeBytes: geoPdfBytes.byteLength,
+            thumbnailDataUrl: pngDataUrl,
+            binaryData: geoPdfBytes,
+            fileName: saveRes.filename,
+            mimeType: 'application/pdf',
+            autoSaveToCatalog: true,
+          });
+          catalogNotice = ` • Disimpan ke Manajemen & Katalog Peta (${formatCatalogSizeBytes(geoPdfBytes.byteLength)})`;
+        } catch (catErr) {
+          console.warn('[Georef Catalog Auto-Save]', catErr);
+          catalogNotice = ' • Salinan katalog offline dilewati (kuota penuh)';
+        }
       }
 
       setStatusMessage(
-        nativeGeoPdfMessage
-          ? `✓ ${nativeGeoPdfMessage}${catalogNotice}`
-          : `✓ GeoPDF Terkalibrasi (${w}×${h} px • EPSG:${geoPdfMeta.epsgCode} • Kompatibel Global Mapper/ArcGIS/QGIS) berhasil diunduh: ${filename}${catalogNotice}`
+        Capacitor.isNativePlatform()
+          ? `✓ GeoPDF Terkalibrasi (${w}×${h} px • EPSG:${geoPdfMeta.epsgCode}) tersimpan langsung ke ${saveRes.fullDisplayPath}${catalogNotice}`
+          : `✓ GeoPDF Terkalibrasi (${w}×${h} px • EPSG:${geoPdfMeta.epsgCode} • Kompatibel Global Mapper/ArcGIS/QGIS) berhasil diunduh: ${saveRes.filename}${catalogNotice}`
       );
-    } catch (err: any) {
-      setStatusMessage(`⚠ Gagal mengekspor GeoPDF: ${err?.message || 'Error'}`);
+    } catch (err: unknown) {
+      setStatusMessage(`⚠ ${formatExportErrorWithMemoryHint(err, 'Gagal mengekspor GeoPDF')}`);
     }
   };
 
@@ -2507,20 +2549,21 @@ export const RasterGeoreferencerModal: React.FC<RasterGeoreferencerModalProps> =
   const handleDownloadWorldFile = () => {
     if (!affineModel) return;
     const content = generateWorldFileContent(affineModel);
-    const filename = `${mapTitle.replace(/\s+/g, '_')}.tfw`;
-    if (Capacitor.isNativePlatform()) {
-      void exportFileNative(content, filename, 'text/plain;charset=utf-8')
-        .then((res) => setStatusMessage(`✓ ${res.message}`))
-        .catch((err: any) =>
-          setStatusMessage(`⚠ Gagal mengekspor World File: ${err?.message || 'Error'}`)
-        );
-      return;
-    }
-    const blob = new Blob([content], { type: 'text/plain' });
-    const link = document.createElement('a');
-    link.download = filename;
-    link.href = URL.createObjectURL(blob);
-    link.click();
+    const now = new Date();
+    const uniqueTs = `${formatTimestampForFilename(now)}_${String(now.getMilliseconds()).padStart(3, '0')}`;
+    const filename = `${mapTitle.replace(/\s+/g, '_')}_${uniqueTs}.tfw`;
+    void saveExportFile({
+      data: content,
+      filename,
+      mimeType: 'text/plain;charset=utf-8',
+      subfolder: 'LANDNAV_LAB',
+    })
+      .then((res) => {
+        setStatusMessage(`✓ World File tersimpan langsung: ${res.fullDisplayPath}`);
+      })
+      .catch((err: unknown) => {
+        setStatusMessage(`⚠ ${formatExportErrorWithMemoryHint(err, 'Gagal mengekspor World File')}`);
+      });
   };
 
   if (!isOpen) return null;
@@ -3707,7 +3750,7 @@ export const RasterGeoreferencerModal: React.FC<RasterGeoreferencerModalProps> =
                   type="checkbox"
                   data-testid="georef-auto-save-catalog-checkbox"
                   checked={autoSaveToCatalog}
-                  onChange={(e) => setAutoSaveToCatalog(e.target.checked)}
+                  onChange={(e) => handleToggleAutoSaveToCatalog(e.target.checked)}
                   className="w-3.5 h-3.5 rounded accent-emerald-500 cursor-pointer shrink-0"
                 />
                 <span>Simpan otomatis ke Manajemen &amp; Katalog Peta (Offline)</span>
@@ -3743,6 +3786,17 @@ export const RasterGeoreferencerModal: React.FC<RasterGeoreferencerModalProps> =
           </div>
         </div>
       </div>
+
+      <ProUpgradeModal
+        isOpen={isProLimitModalOpen}
+        onClose={() => setIsProLimitModalOpen(false)}
+        onOpenLicenseModal={() => {
+          setIsProLimitModalOpen(false);
+          openLicenseSettingsPanel();
+        }}
+        title="Batas Georeferensi Raster Mode FREE (PRO)"
+        message="Mode FREE mendukung maksimal 3 peta raster hasil georeferensi. Aktifkan lisensi PRO di Pengaturan → Lisensi Aplikasi untuk menambah peta georeferensi tanpa batas."
+      />
     </div>
   );
 };
